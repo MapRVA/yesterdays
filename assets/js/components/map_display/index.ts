@@ -104,17 +104,21 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
   // Before the layer control, which may enable a date-filtered base layer
   if (mapDateYear !== null) mapDate(map).setYear(mapDateYear);
 
-  // Setup toggle for other images if enabled
-  if (showOtherImages && imageId) {
-    installToggleOtherImages(map);
-  }
-
   const ctx: MapDisplayContext = {
     map,
     config: resolved,
     colors: { primary: primaryColor, danger: dangerColor },
     scaleHelpers: buildScaleHelpers(enableScaleVisibility),
   };
+
+  // On a single image's map, the other images show only while its "Show
+  // Other Images" checkbox is on
+  const otherImagesShown =
+    showOtherImages && imageId
+      ? installToggleOtherImages(map, () =>
+          ctx.layerControl?.applyImageLayerState(),
+        )
+      : null;
 
   // Add controls
   const layerControl = new LayerControl({
@@ -132,6 +136,7 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
     onImageLayersToggle: (visible) => ctx.timeSlider?.setVisible(visible),
     onImageStyleChange: (style) =>
       ctx.timeSlider?.setHistogramSource(histogramSourceFor(style)),
+    imageLayersAllowed: otherImagesShown,
   });
   ctx.layerControl = layerControl;
   const navControl = new maplibregl.NavigationControl();

@@ -1,34 +1,20 @@
 import type { Map as MapLibreMap } from "maplibre-gl";
-import { LAYER_IDS } from "./layer_ids";
 
 // Installs window.toggleOtherImages, the contract consumed by
-// image_detail.js's "Show Other Images" checkbox handler.
-export function installToggleOtherImages(map: MapLibreMap): void {
+// image_detail.js's "Show Other Images" checkbox handler. Returns whether the
+// other images are switched on; the layer control checks it every time it
+// sets the image layers' visibility (panel toggles, display style, base layer
+// swaps), and `apply` asks it to do so after the checkbox changes.
+export function installToggleOtherImages(
+  map: MapLibreMap,
+  apply: () => void,
+): () => boolean {
+  let showing = false;
   let otherImagesLoaded = false;
 
   window.toggleOtherImages = function (showAll, onLoadCallback) {
-    const visibility = showAll ? "visible" : "none";
-    // Heatmap style layers
-    if (map.getLayer(LAYER_IDS.imageHeatmap)) {
-      map.setLayoutProperty(LAYER_IDS.imageHeatmap, "visibility", visibility);
-    }
-    if (map.getLayer(LAYER_IDS.imageCircles)) {
-      map.setLayoutProperty(LAYER_IDS.imageCircles, "visibility", visibility);
-    }
-    if (map.getLayer(LAYER_IDS.imageDirections)) {
-      map.setLayoutProperty(LAYER_IDS.imageDirections, "visibility", visibility);
-    }
-    // Simple style layers (keep hidden - they're controlled by LayerControl style toggle)
-    if (map.getLayer(LAYER_IDS.imageCirclesSimple)) {
-      map.setLayoutProperty(LAYER_IDS.imageCirclesSimple, "visibility", "none");
-    }
-    if (map.getLayer(LAYER_IDS.imageDirectionsSimple)) {
-      map.setLayoutProperty(
-        LAYER_IDS.imageDirectionsSimple,
-        "visibility",
-        "none",
-      );
-    }
+    showing = showAll;
+    apply();
 
     // Handle loading callback
     if (showAll && onLoadCallback) {
@@ -46,4 +32,6 @@ export function installToggleOtherImages(map: MapLibreMap): void {
       }
     }
   };
+
+  return () => showing;
 }

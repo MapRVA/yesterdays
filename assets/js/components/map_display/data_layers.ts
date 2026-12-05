@@ -205,20 +205,9 @@ export async function setupMapDataLayers(ctx: MapDisplayContext): Promise<void> 
     });
   }
 
-  // Restore visibility, display style, and point size from LayerControl state
+  // Restore visibility (including the "Show Other Images" checkbox, which
+  // the layer control checks), display style, and point size
   if (ctx.layerControl) {
     ctx.layerControl.applyImageLayerState();
-  }
-
-  // When "Show Other Images" toggle controls visibility, re-hide layers
-  // unless the toggle checkbox is currently checked (applyImageLayerState
-  // above doesn't know about the separate toggle and would make them visible).
-  if (showOtherImages && imageId) {
-    const toggle = document.getElementById(
-      "show-other-images-toggle",
-    ) as HTMLInputElement | null;
-    if (!toggle || !toggle.checked) {
-      window.toggleOtherImages?.(false);
-    }
   }
 }

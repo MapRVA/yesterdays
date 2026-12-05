@@ -131,6 +131,7 @@ export class LayerControl implements IControl {
       onStyleSwap: options.onStyleSwap ?? null,
       onImageLayersToggle: options.onImageLayersToggle ?? null,
       onImageStyleChange: options.onImageStyleChange ?? null,
+      imageLayersAllowed: options.imageLayersAllowed ?? null,
     };
   }
 
@@ -213,7 +214,7 @@ export class LayerControl implements IControl {
     if (!this.map) return;
     updateImageLayerVisibility(
       this.map,
-      this.imageLayersVisible,
+      this.imageLayersVisible && (this.options.imageLayersAllowed?.() ?? true),
       this.imageDisplayStyle,
     );
     updateSimpleCircleRadius(this.map, this.simpleCircleRadius);

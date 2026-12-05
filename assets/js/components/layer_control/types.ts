@@ -61,6 +61,9 @@ export interface LayerControlOptions {
   onImageLayersToggle?: ((visible: boolean) => void) | null;
   // Called when the image display style (heatmap or simple) changes
   onImageStyleChange?: ((style: ImageDisplayStyle) => void) | null;
+  // Whether the page lets the image layers show at all, on top of the
+  // panel's own toggle (e.g. image detail's "Show Other Images" checkbox)
+  imageLayersAllowed?: (() => boolean) | null;
 }
 
 // LayerControlOptions after defaults are applied in the constructor.
@@ -72,6 +75,7 @@ export interface ResolvedLayerControlOptions {
   onStyleSwap: ((map: MapLibreMap) => void | Promise<void>) | null;
   onImageLayersToggle: ((visible: boolean) => void) | null;
   onImageStyleChange: ((style: ImageDisplayStyle) => void) | null;
+  imageLayersAllowed: (() => boolean) | null;
 }
 
 interface BaseLayerCommon {
