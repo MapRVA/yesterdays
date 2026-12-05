@@ -671,12 +671,12 @@ export class TimeSliderControl implements maplibregl.IControl {
       // whole number of pixels above the body (a fractional offset smears
       // its edges the same way), and the viewBox matches it 1:1. Bootstrap's
       // arrow is twice as wide as it is tall.
+      // Read from the stylesheet's top rather than measured between the
+      // boxes: Firefox's measurement varies with where the bubble sits, so
+      // the map date's bubble, whose top depends on this, would alternate
+      // by a device pixel between consecutive years.
       shape.style.top = "";
-      shape.style.height = "";
-      // Measured unflipped (a flip moves its box)
-      shape.style.transform = "";
-      const arrowHeight =
-        inner.getBoundingClientRect().top - shape.getBoundingClientRect().top;
+      const arrowHeight = -parseFloat(getComputedStyle(shape).top);
       const above = Math.ceil(arrowHeight * dpr) / dpr;
       shape.style.top = `${-above}px`;
       shape.style.height = `${h + above}px`;
