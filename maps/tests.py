@@ -92,6 +92,36 @@ class LayerExtentTileTests(TestCase):
         self.layer.save()
         self.assertEqual(self.tile().content, b"")
 
+    def test_all_flag_ignores_minimum_zoom(self):
+        url = reverse("maps:layer_extent_tile", args=[0, 0, 0])
+        self.assertEqual(self.client.get(url).content, b"")
+        self.assertIn(b"Local sheet", self.client.get(url, {"all": "1"}).content)
+
+    def test_tile_carries_slugs_and_area_for_layer_popup(self):
+        self.collection.slug = "collection-slug"
+        self.collection.save()
+        self.layer.slug = "layer-slug"
+        self.layer.save()
+        content = self.tile().content
+        for value in (
+            b"collection_slug",
+            b"collection-slug",
+            b"layer-slug",
+            b"area",
+        ):
+            self.assertIn(value, content)
+
+    def test_polygon_area_is_stored_and_follows_polygon_edits(self):
+        self.layer.refresh_from_db()
+        original = self.layer.polygon_area
+        self.assertGreater(original, 0)
+        # About 0.88 km x 1.11 km near Richmond, measured on the spheroid.
+        self.layer.polygon = Polygon.from_bbox((-77.45, 37.53, -77.44, 37.54))
+        self.layer.save()
+        self.layer.refresh_from_db()
+        self.assertAlmostEqual(self.layer.polygon_area / 1e6, 0.98, delta=0.05)
+        self.assertNotEqual(self.layer.polygon_area, original)
+
     def test_tiny_polygons_are_retained_for_discovery(self):
         self.layer.polygon = Polygon.from_bbox(
             (-77.440001, 37.540001, -77.44, 37.540002)
@@ -354,6 +384,14 @@ class BrowseMapsRegionTests(TestCase):
         ):
             self.assertContains(response, layer.name)
 
+    def test_layer_index_title_and_footprint_map(self):
+        response = self.browse()
+        self.assertContains(response, "<title>Yesterdays Layer Index</title>")
+        self.assertContains(response, "<h1 class=\"mb-0\">Yesterdays Layer Index</h1>")
+        self.assertContains(response, "Explore Layers")
+        tiles_url = reverse("maps:layer_extent_tile", args=[0, 0, 0]) + "?all=1"
+        self.assertContains(response, f'data-tiles-url="{tiles_url}"')
+
     def test_unknown_selection_behaves_like_no_selection(self):
         response = self.browse("missing-region")
         self.assertContains(response, self.virginia_layer.name)
@@ -366,7 +404,8 @@ class BrowseMapsRegionTests(TestCase):
         self.assertNotContains(response, self.other_layer.name)
         self.assertNotContains(response, self.unassigned_layer.name)
         self.assertNotContains(response, self.other_layer.collection.name)
-        self.assertContains(response, "Map Layers for Virginia")
+        self.assertContains(response, "Layers for Virginia")
+        self.assertNotContains(response, "Explore Layers")
 
     def test_child_selection_does_not_include_ancestor_layer(self):
         response = self.browse(self.richmond.slug)

@@ -19,11 +19,16 @@ from .models import LayerCollection, MapLayer
 
 @require_http_methods(["GET"])
 def layer_extent_tile(request, z, x, y):
-    """Cacheable discovery polygons; high-zoom visibility is filtered locally."""
+    """Cacheable discovery polygons; high-zoom visibility is filtered locally.
+
+    ``?all=1`` drops the minimum-zoom filter so every footprint appears at
+    every zoom, as the Layer Index map wants.
+    """
     if not (
         0 <= z <= settings.MAP_LAYER_TILE_MAX_ZOOM and 0 <= x < 2**z and 0 <= y < 2**z
     ):
         return HttpResponse(status=404)
+    include_all = request.GET.get("all") == "1"
 
     # Use the existing WGS84 spatial index before transforming matching polygons.
     # At the source's maxzoom include ALL minimum zooms: the client overzooms
@@ -32,18 +37,21 @@ def layer_extent_tile(request, z, x, y):
         WITH bounds AS (
             SELECT ST_TileEnvelope(%s, %s, %s) AS geom
         ), candidates AS (
-            SELECT l.id, l.name, l.type, l.url, l.attribution, l.min_zoom,
+            SELECT l.id, l.name, l.slug, l.type, l.url, l.attribution, l.min_zoom,
                    l."order" AS layer_order, c.id AS collection_id,
-                   c.name AS collection_name, c."order" AS collection_order,
+                   c.name AS collection_name, c.slug AS collection_slug,
+                   c."order" AS collection_order,
+                   l.polygon_area AS area,
                    ST_Transform(l.polygon, 3857) AS polygon, b.geom AS bounds
             FROM maps_maplayer l
             JOIN maps_layercollection c ON c.id = l.collection_id
             CROSS JOIN bounds b
             WHERE ST_Intersects(l.polygon, ST_Transform(b.geom, 4326))
-              AND (l.min_zoom <= %s OR %s = %s)
+              AND (l.min_zoom <= %s OR %s = %s OR %s)
         ), features AS (
-            SELECT id, name, type, url, attribution, min_zoom, layer_order,
-                   collection_id, collection_name, collection_order,
+            SELECT id, name, slug, type, url, attribution, min_zoom, layer_order,
+                   collection_id, collection_name, collection_slug,
+                   collection_order, area,
                    COALESCE(
                        ST_AsMVTGeom(polygon, bounds, 4096, 0),
                        ST_AsMVTGeom(
@@ -59,7 +67,9 @@ def layer_extent_tile(request, z, x, y):
     # Tiny polygons can collapse during tile quantization. Retain a point for
     # discovery instead of silently dropping those sheets from every zoom.
     with connection.cursor() as cursor:
-        cursor.execute(sql, [z, x, y, z, z, settings.MAP_LAYER_TILE_MAX_ZOOM])
+        cursor.execute(
+            sql, [z, x, y, z, z, settings.MAP_LAYER_TILE_MAX_ZOOM, include_all]
+        )
         tile = bytes(cursor.fetchone()[0] or b"")
 
     response = HttpResponse(tile, content_type="application/vnd.mapbox-vector-tile")
@@ -108,7 +118,11 @@ def browse_maps(request):
     return render(
         request,
         "maps/browse_maps.html",
-        {"collections": collections_with_rendered, "current_region": region},
+        {
+            "collections": collections_with_rendered,
+            "current_region": region,
+            "layer_tile_max_zoom": settings.MAP_LAYER_TILE_MAX_ZOOM,
+        },
     )
 
 

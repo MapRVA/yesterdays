@@ -4,6 +4,7 @@ from django.contrib.gis.db import models as gis_models
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator
 from django.db import models
+from django.db.models import Func
 from django.urls import reverse
 from django.utils.text import slugify
 
@@ -146,6 +147,22 @@ class MapLayer(models.Model):
         blank=True,
         validators=[validate_layer_polygon],
         help_text="Geographic extent of this collection layer. Global layers have no extent.",
+    )
+    # The footprint's area in square metres on the spheroid, which the Layer
+    # Index uses to list overlapping layers smallest first. Postgres keeps it
+    # in step with ``polygon`` on every write, so tiles needn't compute it.
+    polygon_area = models.GeneratedField(
+        expression=Func(
+            Func(
+                "polygon",
+                function="geography",
+                output_field=gis_models.PolygonField(geography=True),
+            ),
+            function="ST_Area",
+            output_field=models.FloatField(),
+        ),
+        output_field=models.FloatField(),
+        db_persist=True,
     )
     min_zoom = models.PositiveSmallIntegerField(
         null=True,

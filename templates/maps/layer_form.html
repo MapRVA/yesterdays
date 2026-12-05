@@ -23,7 +23,7 @@
         <nav aria-label="breadcrumb" class="mb-4">
             <ol class="breadcrumb">
                 <li class="breadcrumb-item"><a href="{% url 'home' %}">Home</a></li>
-                <li class="breadcrumb-item"><a href="{% url 'maps:browse_maps' %}">Map Layers</a></li>
+                <li class="breadcrumb-item"><a href="{% url 'maps:browse_maps' %}">Layer Index</a></li>
                 <li class="breadcrumb-item"><a href="{% url 'maps:layer_manage' %}">Manage</a></li>
                 <li class="breadcrumb-item active" aria-current="page">{% if layer %}{{ layer.name }}{% else %}New Layer{% endif %}</li>
             </ol>
