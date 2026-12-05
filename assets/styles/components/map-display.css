@@ -32,22 +32,40 @@
     font-size: 0.5rem;
 }
 
-/* Dark mode support for MapLibre popups using Bootstrap CSS variables */
+/* Dark mode support for MapLibre popups using Bootstrap CSS variables.
+   The .maplibregl-map prefix outranks MapLibre's own popup rules (including
+   its per-anchor tip colours), so these hold whichever stylesheet loads last. */
 @media (prefers-color-scheme: dark) {
-    .maplibregl-popup-content {
+    .maplibregl-map .maplibregl-popup-content {
         background-color: var(--bs-body-bg);
         color: var(--bs-body-color);
     }
 
-    .maplibregl-popup-tip {
+    .maplibregl-map .maplibregl-popup-anchor-top .maplibregl-popup-tip,
+    .maplibregl-map .maplibregl-popup-anchor-top-left .maplibregl-popup-tip,
+    .maplibregl-map .maplibregl-popup-anchor-top-right .maplibregl-popup-tip {
+        border-bottom-color: var(--bs-body-bg);
+    }
+
+    .maplibregl-map .maplibregl-popup-anchor-bottom .maplibregl-popup-tip,
+    .maplibregl-map .maplibregl-popup-anchor-bottom-left .maplibregl-popup-tip,
+    .maplibregl-map .maplibregl-popup-anchor-bottom-right .maplibregl-popup-tip {
         border-top-color: var(--bs-body-bg);
     }
 
-    .maplibregl-popup-close-button {
+    .maplibregl-map .maplibregl-popup-anchor-left .maplibregl-popup-tip {
+        border-right-color: var(--bs-body-bg);
+    }
+
+    .maplibregl-map .maplibregl-popup-anchor-right .maplibregl-popup-tip {
+        border-left-color: var(--bs-body-bg);
+    }
+
+    .maplibregl-map .maplibregl-popup-close-button {
         color: var(--bs-body-color);
     }
 
-    .maplibregl-popup-close-button:hover {
+    .maplibregl-map .maplibregl-popup-close-button:hover {
         background-color: var(--bs-secondary-bg);
     }
 }
