@@ -174,9 +174,9 @@
                     <div class="card-body p-0">
                         <div class="map-container">
                             {% if georeference %}
-                                {% include 'images/partials/map_display.html' with image_id=image.id map_id='image-detail-map' height='40vh' center_lat=georeference.point.y center_lng=georeference.point.x zoom_level=16 aerial_georeference=polygonal_georeference show_other_images=True current_image_direction=georeference.direction %}
+                                {% include 'images/partials/map_display.html' with image_id=image.id map_id='image-detail-map' height='40vh' center_lat=georeference.point.y center_lng=georeference.point.x zoom_level=16 aerial_georeference=polygonal_georeference map_date_year=image.map_date_year show_other_images=True current_image_direction=georeference.direction %}
                             {% elif polygonal_georeference %}
-                                {% include 'images/partials/map_display.html' with map_id='image-detail-map' height='40vh' aerial_georeference=polygonal_georeference disable_image_points=True %}
+                                {% include 'images/partials/map_display.html' with map_id='image-detail-map' height='40vh' aerial_georeference=polygonal_georeference map_date_year=image.map_date_year disable_image_points=True %}
                             {% endif %}
                         </div>
                     </div>

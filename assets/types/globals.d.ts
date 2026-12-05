@@ -67,6 +67,7 @@ declare global {
     type: MapLayerType;
     url: string;
     imageHandler: ImageHandlerKey | "";
+    dateFiltered: boolean;
     attribution: string;
     collection: string;
   }
@@ -89,6 +90,9 @@ declare global {
     MAP_LAYERS_DATA?: MapLayersData;
     // Earliest year on the map's date-range slider (settings.TIME_SLIDER_MIN_YEAR)
     TIME_SLIDER_MIN_YEAR?: number | null;
+    // Starting year of a date-filtered base layer such as OpenHistoricalMap
+    // (settings.MAP_DATE_DEFAULT_YEAR)
+    MAP_DATE_DEFAULT_YEAR?: number | null;
     // Highest zoom of clustered image-point tiles
     // (settings.MAP_TILE_CLUSTER_MAX_ZOOM; negative = no clustering)
     MAP_TILE_CLUSTER_MAX_ZOOM?: number | null;

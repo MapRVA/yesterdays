@@ -13,6 +13,7 @@ import type { Polygon } from "geojson";
 import { LayerExtentEditor } from "../components/layer_extent_editor";
 import { LayerMinZoomPicker } from "../components/layer_min_zoom_picker";
 import { styleImageHandlers } from "../components/layer_control/image_handlers";
+import { mapDate } from "../components/map_date";
 import type {
   ImageHandlerKey,
   MapLayerType,
@@ -35,6 +36,7 @@ interface LayerEditor {
   type: MapLayerType;
   url: string;
   imageHandler: ImageHandlerKey | "";
+  dateFiltered: boolean;
   attribution: string;
   collection: string;
   minZoom: number | null;
@@ -49,7 +51,11 @@ interface LayerEditor {
   prepareSubmit(event: SubmitEvent): void;
   destroy(): void;
   _syncZoomPicker(): void;
-  _buildMap(style: string, imageHandler: ImageHandlerKey | ""): MapLibreMap;
+  _buildMap(
+    style: string,
+    imageHandler: ImageHandlerKey | "",
+    dateFiltered: boolean,
+  ): MapLibreMap;
   _setStatus(status: PreviewStatus, text?: string): void;
 }
 
@@ -91,6 +97,7 @@ document.addEventListener("alpine:init", () => {
     let zoomPicker: LayerMinZoomPicker | null = null;
     let styleUrl: string | null = null;
     let previewImageHandler: ImageHandlerKey | "" = "";
+    let previewDateFiltered = false;
     let polygon = polygonData.polygon;
     let hasCollection = Boolean(config?.collection);
     const minZoomInput = document.querySelector<HTMLInputElement>(
@@ -134,6 +141,7 @@ document.addEventListener("alpine:init", () => {
       type: config?.type ?? "pmtiles",
       url: config?.url ?? "",
       imageHandler: config?.imageHandler ?? "",
+      dateFiltered: config?.dateFiltered ?? false,
       attribution: config?.attribution ?? "",
       collection: config?.collection ?? "",
       minZoom: initialMinZoom,
@@ -154,7 +162,11 @@ document.addEventListener("alpine:init", () => {
         });
       },
 
-      _buildMap(style: string, imageHandler: ImageHandlerKey | ""): MapLibreMap {
+      _buildMap(
+        style: string,
+        imageHandler: ImageHandlerKey | "",
+        dateFiltered: boolean,
+      ): MapLibreMap {
         const container = document.getElementById("layer-preview-map");
         if (!container) throw new Error("Missing #layer-preview-map");
         const map = new maplibregl.Map({
@@ -168,6 +180,11 @@ document.addEventListener("alpine:init", () => {
             url: style,
             image_handler: imageHandler,
           });
+        }
+        // A time-enabled style previews at the map date, with the compact
+        // slider to move it
+        if (dateFiltered) {
+          mapDate(map).setEnabled(true, { styleIsCurrent: true });
         }
         map.addControl(new maplibregl.NavigationControl());
         map.addControl(new maplibregl.FullscreenControl());
@@ -195,13 +212,18 @@ document.addEventListener("alpine:init", () => {
           // out, so a handler change rebuilds the map like a URL change does.
           const nextImageHandler =
             wantStyleMode && !hasCollection ? this.imageHandler : "";
+          // Likewise the date filter, whose conditions are added to a style's
+          // layers as it loads and aren't taken off again
+          const nextDateFiltered =
+            wantStyleMode && !hasCollection && this.dateFiltered;
 
           // Tear down Geoman before replacing its map. The form owns geometry
           // throughout, including when a style URL fails to load.
           if (
             map &&
             (nextStyleUrl !== styleUrl ||
-              nextImageHandler !== previewImageHandler)
+              nextImageHandler !== previewImageHandler ||
+              nextDateFiltered !== previewDateFiltered)
           ) {
             const camera = { center: map.getCenter(), zoom: map.getZoom() };
             await stopEditor();
@@ -209,6 +231,7 @@ document.addEventListener("alpine:init", () => {
             map = this._buildMap(
               nextStyleUrl ?? protomapsStyleUrl(),
               nextImageHandler,
+              nextDateFiltered,
             );
             map.jumpTo(camera);
           }
@@ -216,10 +239,12 @@ document.addEventListener("alpine:init", () => {
             map = this._buildMap(
               nextStyleUrl ?? protomapsStyleUrl(),
               nextImageHandler,
+              nextDateFiltered,
             );
           }
           styleUrl = nextStyleUrl;
           previewImageHandler = nextImageHandler;
+          previewDateFiltered = nextDateFiltered;
           const currentMap = map;
 
           if (!hasCollection && editor) await stopEditor();

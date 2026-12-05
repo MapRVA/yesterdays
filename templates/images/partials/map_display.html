@@ -26,6 +26,9 @@ Usage:
   below). Either way it moves into the map while fullscreen.
 - Date-range slider: starts collapsed; pass time_slider_collapsed=False to start
   it open (the /map/ page does).
+- Map date: pass map_date_year to start a date-filtered base layer
+  (OpenHistoricalMap) at that year rather than settings.MAP_DATE_DEFAULT_YEAR
+  (the image detail page passes the middle of the image's date range).
 {% endcomment %}
 
 <!-- Load bundled map display module (includes all CSS) -->
@@ -156,7 +159,8 @@ document.addEventListener('DOMContentLoaded', function() {
         directionImageUrl: '{% static "images/surveillance-direction.png" %}',
         currentImageDirection: {% if current_image_direction is not None and current_image_direction != "" %}{{ current_image_direction }}{% else %}null{% endif %},
         attributionContainerId: {% if attribution_container_id %}'{{ attribution_container_id|escapejs }}'{% elif attribution_placement == 'map' %}null{% else %}mapId + '-attribution'{% endif %},
-        timeSliderCollapsed: {% if time_slider_collapsed is False %}false{% else %}true{% endif %}
+        timeSliderCollapsed: {% if time_slider_collapsed is False %}false{% else %}true{% endif %},
+        mapDateYear: {% if map_date_year is not None %}{{ map_date_year|unlocalize }}{% else %}null{% endif %}
     });
 });
 </script>

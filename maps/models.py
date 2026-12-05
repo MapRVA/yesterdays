@@ -102,6 +102,14 @@ class MapLayer(models.Model):
             "MapLibre Style layers."
         ),
     )
+    date_filtered = models.BooleanField(
+        default=False,
+        help_text=(
+            "Time-enabled style, such as OpenHistoricalMap: its features are "
+            "filtered to the map date chosen on the time slider. Only applies "
+            "to MapLibre Style layers."
+        ),
+    )
     source_link = models.URLField(
         blank=True, help_text="Optional URL to the source of this map layer"
     )
@@ -249,6 +257,15 @@ class MapLayer(models.Model):
                 {
                     "image_handler": (
                         "Image handlers only apply to MapLibre Style layers."
+                    )
+                }
+            )
+
+        if self.date_filtered and self.type != "style":
+            raise ValidationError(
+                {
+                    "date_filtered": (
+                        "Date filtering only applies to MapLibre Style layers."
                     )
                 }
             )

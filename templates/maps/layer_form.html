@@ -11,6 +11,7 @@
         type: "{{ form.type.value|default:'pmtiles'|escapejs }}",
         url: "{{ form.url.value|default:''|escapejs }}",
         imageHandler: "{{ form.image_handler.value|default:''|escapejs }}",
+        dateFiltered: {% if form.date_filtered.value %}true{% else %}false{% endif %},
         collection: "{{ form.collection.value|default:''|escapejs }}",
         attribution: "{{ form.attribution.value|default:''|escapejs }}"
     };
@@ -48,8 +49,13 @@
                     <div class="card-header"><h2 class="h6 mb-0">{{ title }}</h2></div>
                     <div class="card-body">
                         {% for field in fields %}
-                            <div class="mb-3"{% if field.name == 'image_handler' %} x-show="type === 'style' && !collection" x-cloak{% endif %}>
-                                {% if field.field.widget.input_type == 'checkbox' %}
+                            <div class="mb-3"{% if field.name == 'image_handler' or field.name == 'date_filtered' %} x-show="type === 'style' && !collection" x-cloak{% endif %}>
+                                {% if field.name == 'date_filtered' %}
+                                    <div class="form-check">
+                                        <input type="checkbox" name="{{ field.html_name }}" id="{{ field.id_for_label }}" class="form-check-input" x-model="dateFiltered" @change="render()">
+                                        <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label>
+                                    </div>
+                                {% elif field.field.widget.input_type == 'checkbox' %}
                                     <div class="form-check">
                                         {{ field }}
                                         <label class="form-check-label" for="{{ field.id_for_label }}">{{ field.label }}</label>

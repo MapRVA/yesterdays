@@ -6016,3 +6016,59 @@ class UserAvatarTests(ContributorFixturesMixin, TestCase):
         response = self.client.get(anonymous.get_absolute_url())
         self.assertContains(response, 'class="user-avatar-standin"')
         self.assertContains(response, "Anonymous")
+
+
+class ImageMapDateYearTests(TestCase):
+    """On an image's page, a date-filtered base map (OpenHistoricalMap)
+    starts at the middle of the image's date range."""
+
+    @classmethod
+    def setUpTestData(cls):
+        source = Source.objects.create(
+            name="Map date source",
+            slug="map-date-source",
+            url="https://example.com/map-date",
+            description="",
+        )
+        cls.collection = Collection.objects.create(
+            source=source, name="Map date collection", slug="map-date-collection"
+        )
+
+    def make_image(self, edtf_date=None):
+        return Image.objects.create(
+            collection=self.collection,
+            title="Map date image",
+            permalink="https://img.example.com/map-date.jpg",
+            edtf_date=edtf_date,
+        )
+
+    def test_middle_of_the_date_range(self):
+        self.assertEqual(self.make_image("1920/1930").map_date_year, 1925)
+
+    def test_single_year(self):
+        self.assertEqual(self.make_image("1905").map_date_year, 1905)
+
+    def test_undated_image_has_none(self):
+        self.assertIsNone(self.make_image().map_date_year)
+
+    @override_settings(TIME_SLIDER_MIN_YEAR=1850)
+    def test_kept_within_the_time_slider(self):
+        self.assertEqual(self.make_image("1700/1800").map_date_year, 1850)
+
+    def get_detail_page(self, image):
+        # The page only shows a map for a georeferenced image
+        Georeference.objects.create(
+            image=image,
+            point=Point(-77.43, 37.54, srid=4326),
+            confidence="high",
+            georeferenced_by=User.objects.create_user(f"map_date_{image.id}"),
+        )
+        return self.client.get(reverse("images:image_detail", args=[image.id]))
+
+    def test_detail_page_passes_it_to_the_map(self):
+        response = self.get_detail_page(self.make_image("1940/1950"))
+        self.assertContains(response, "mapDateYear: 1945")
+
+    def test_undated_detail_page_keeps_the_default(self):
+        response = self.get_detail_page(self.make_image())
+        self.assertContains(response, "mapDateYear: null")

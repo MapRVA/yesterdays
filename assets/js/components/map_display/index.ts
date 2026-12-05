@@ -8,6 +8,7 @@ import "@maplibre/maplibre-gl-geocoder/dist/maplibre-gl-geocoder.css";
 import "../../../styles/components/map-display.css";
 import "./pmtiles_protocol";
 import { initialMapStyle, LayerControl } from "../layer_control";
+import { mapDate } from "../map_date";
 import { addResponsiveGeocoder } from "../responsive_geocoder";
 import { addCornerAttribution, mountExternalAttribution } from "./attribution";
 import { boundsFromAerialGeometry } from "./bounds";
@@ -61,6 +62,7 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
     currentImageDirection = null,
     attributionContainerId = null,
     timeSliderCollapsed = true,
+    mapDateYear = null,
   } = config;
 
   const resolved: ResolvedMapDisplayConfig = {
@@ -83,6 +85,7 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
     currentImageDirection,
     attributionContainerId,
     timeSliderCollapsed,
+    mapDateYear,
   };
 
   // Setup PMTiles protocol
@@ -97,6 +100,9 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
     attributionControl: false,
     ...initialMapView({ center, zoom, bounds }),
   });
+
+  // Before the layer control, which may enable a date-filtered base layer
+  if (mapDateYear !== null) mapDate(map).setYear(mapDateYear);
 
   // Setup toggle for other images if enabled
   if (showOtherImages && imageId) {

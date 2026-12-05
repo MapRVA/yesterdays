@@ -1,0 +1,407 @@
+/* Time Slider Control: a collapsible Bootstrap card in the bottom-right
+   corner. Colors come from Bootstrap's variables, so it follows $primary and
+   the dark-mode palette. */
+.time-slider-ctrl {
+    width: 26rem;
+    max-width: calc(100vw - 20px);
+}
+
+/* Collapsed, the card is just its header, so shrink it to fit */
+.time-slider-ctrl.time-slider-collapsed {
+    width: auto;
+}
+
+/* Phones: stretch the expanded card across the bottom of the map, keeping
+   the usual MapLibre control inset on every side (plus the iPhone home-bar
+   inset below); collapsed, it stays a small header in the corner. The corner
+   container is stretched across the map so the card can fill it; anything
+   in the bottom-left corner (the fullscreen credit) is lifted above the card
+   by its published height. */
+@media (max-width: 767.98px) {
+    .maplibregl-ctrl-bottom-right:has(> .time-slider-ctrl:not(.time-slider-collapsed)) {
+        left: 0;
+    }
+
+    .maplibregl-ctrl-bottom-right > .time-slider-ctrl:not(.time-slider-collapsed) {
+        float: none;
+        width: auto;
+        max-width: none;
+        margin: 0 10px calc(10px + env(safe-area-inset-bottom));
+    }
+
+    .maplibregl-ctrl-bottom-right > .time-slider-ctrl.time-slider-collapsed {
+        margin-bottom: calc(10px + env(safe-area-inset-bottom));
+    }
+
+    /* While its width animates, keep the card against the right edge */
+    .maplibregl-ctrl-bottom-right > .time-slider-ctrl.time-slider-resizing {
+        float: right;
+    }
+
+    .maplibregl-map .maplibregl-ctrl-bottom-left {
+        bottom: var(--time-slider-height, 0px);
+    }
+}
+
+.time-slider-card {
+    /* Year positions run between the plot's edges inset by this much,
+       leaving the end years' bubbles room for their arrows (insetPx() in
+       time_slider_control.ts assumes 0.5rem) */
+    --inset: 0.5rem;
+    --histogram-height: 2.5rem;
+    font-size: 0.875rem;
+}
+
+/* The header doubles as the collapse toggle */
+.time-slider-header {
+    display: flex;
+    align-items: center;
+    gap: 0.5rem;
+    width: 100%;
+    padding: 0.375rem 0.625rem;
+    border-width: 0 0 var(--bs-card-border-width) 0;
+    color: var(--bs-body-color);
+    text-align: start;
+    cursor: pointer;
+}
+
+/* MapLibre tints every button in a control on hover and press
+   (.maplibregl-ctrl button:not(:disabled):hover/:active, a faint black
+   wash), outranking Bootstrap's own button states. Restore them: otherwise
+   the reset button's hover turns its icon white on a near-white card. */
+.time-slider-card .time-slider-header:not(:disabled):hover,
+.time-slider-card .time-slider-header:not(:disabled):active {
+    background-color: var(--bs-tertiary-bg);
+}
+
+.time-slider-card .btn:not(:disabled):hover {
+    background-color: var(--bs-btn-hover-bg);
+}
+
+.time-slider-card .btn:not(:disabled):active {
+    background-color: var(--bs-btn-active-bg);
+}
+
+.time-slider-header:focus-visible {
+    outline: 0;
+    box-shadow: inset 0 0 0 0.2rem rgba(var(--bs-primary-rgb), 0.25);
+}
+
+/* Collapsed: the header is the whole card, so round it all the way and drop
+   its bottom border. */
+.time-slider-header.collapsed {
+    border-bottom-width: 0;
+    border-radius: var(--bs-card-inner-border-radius);
+}
+
+.time-slider-chevron {
+    font-size: 0.75rem;
+    color: var(--bs-secondary-color);
+    transition: transform 0.2s ease-in-out;
+}
+
+.time-slider-header:not(.collapsed) .time-slider-chevron {
+    transform: rotate(180deg);
+}
+
+/* The height phase's half of the expand/collapse ease-in-out (see
+   EASE_IN_HALF/EASE_OUT_HALF in time_slider_control.ts). Expanding, it's the
+   second phase, so it decelerates; collapsing, it's the first, so it
+   accelerates. Bootstrap updates the header's .collapsed class as the height
+   transition begins, so it tells the two apart. */
+.time-slider-header:not(.collapsed) + .collapsing {
+    transition-timing-function: cubic-bezier(0.29, 0.5, 0.58, 1);
+}
+
+.time-slider-header.collapsed + .collapsing {
+    transition-timing-function: cubic-bezier(0.42, 0, 0.71, 0.5);
+}
+
+/* The selected range, shown only while collapsed (expanded, the From/To
+   inputs say it). Tied to the card's width state rather than the header's
+   .collapsed class, so it appears as the card narrows, not mid-collapse. */
+.time-slider-ctrl:not(.time-slider-collapsed) .time-slider-pill {
+    display: none;
+}
+
+/* The histogram, its scale, and the year bubbles that pick the range. No
+   text selection, so dragging a bubble doesn't highlight the years. While a
+   date-filtered base layer is active, a row on top holds the map date's
+   bubble (--map-date-row tall). */
+.time-slider-plot {
+    --map-date-row: 0px;
+    position: relative;
+    padding-top: var(--map-date-row);
+    -webkit-user-select: none;
+    user-select: none;
+}
+
+.time-slider-plot.time-slider-has-map-date {
+    --map-date-row: 2rem;
+}
+
+/* The compact slider (no image filtering): just the scale and the map date */
+.time-slider-compact .time-slider-card {
+    --histogram-height: 0px;
+}
+
+.time-slider-compact .time-slider-histogram,
+.time-slider-compact [data-role="start-bubble"],
+.time-slider-compact [data-role="end-bubble"],
+.time-slider-compact [data-role="range-row"] {
+    display: none !important;
+}
+
+/* Histogram of the images in view per year, standing on the scale's axis.
+   The SVG's x axis is in years and stretches to the inset width, so each bar
+   sits over its year's tick. A primary copy of the bars, clipped to the
+   selected years, lies over the grey one. */
+.time-slider-histogram {
+    position: relative;
+    height: var(--histogram-height);
+    margin: 0 var(--inset);
+}
+
+.time-slider-histogram svg {
+    display: block;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+}
+
+.time-slider-histogram-base {
+    fill: var(--bs-gray-400);
+}
+
+.time-slider-histogram-selected {
+    fill: var(--bs-primary);
+}
+
+@media (prefers-color-scheme: dark) {
+    .time-slider-histogram-base {
+        fill: var(--bs-gray-700);
+    }
+}
+
+.time-slider-histogram-empty {
+    display: none;
+    position: absolute;
+    inset: 0;
+    align-items: center;
+    justify-content: center;
+    font-size: 0.75rem;
+    color: var(--bs-secondary-color);
+}
+
+.time-slider-histogram.empty .time-slider-histogram-empty {
+    display: flex;
+}
+
+/* Graduations under the histogram: decade ticks (half-century ticks
+   longer), inset like the histogram so a tick sits under its year's bar.
+   Ticks inside the selected range take the primary color. */
+.time-slider-scale {
+    position: relative;
+    height: 0.625rem;
+    margin: 0 var(--inset);
+}
+
+/* The baseline the bars stand on and the ticks hang from, drawn like a
+   tick: 1px, in the ticks' grey. It reaches half a year past the first and
+   last years, like their bars. */
+.time-slider-axis {
+    position: absolute;
+    top: 0;
+    left: calc(-100% * var(--half-bin));
+    right: calc(-100% * var(--half-bin));
+    height: 1px;
+    background-color: var(--bs-gray-500);
+}
+
+@media (prefers-color-scheme: dark) {
+    .time-slider-axis {
+        background-color: var(--bs-gray-600);
+    }
+}
+
+/* Positioned by layoutScale(), snapped to whole device pixels; --pos
+   (0–1) places them until then. */
+.time-slider-tick {
+    position: absolute;
+    top: 0;
+    left: calc(var(--pos) * 100% - 0.5px);
+    width: 1px;
+    height: 0.3125rem;
+    background-color: var(--bs-gray-500);
+}
+
+.time-slider-tick.major {
+    height: 0.5rem;
+}
+
+.time-slider-tick.end {
+    height: 0.625rem;
+}
+
+.time-slider-tick.in-range {
+    background-color: var(--bs-primary);
+}
+
+@media (prefers-color-scheme: dark) {
+    .time-slider-tick {
+        background-color: var(--bs-gray-600);
+    }
+
+    .time-slider-tick.in-range {
+        background-color: var(--bs-primary-text-emphasis);
+    }
+}
+
+/* The scale's end years, flush with the plot's edges like the bubbles and
+   the From/To inputs, so nothing reaches into the card's padding. The year
+   bubbles (below) hang over this row and the scale; layoutScale() hides an
+   end year a bubble covers. The row is tall enough to clear the bubbles. */
+.time-slider-labels {
+    position: relative;
+    height: 1.2rem;
+}
+
+.time-slider-bound {
+    position: absolute;
+    top: 0;
+    font-size: 0.75rem;
+    line-height: 1.2;
+    color: var(--bs-secondary-color);
+    font-variant-numeric: tabular-nums;
+}
+
+.time-slider-bound[data-role="min-label"] {
+    left: 0;
+}
+
+.time-slider-bound[data-role="max-label"] {
+    right: 0;
+}
+
+/* The handles: a year bubble for each end of the range, a Bootstrap tooltip
+   in the primary color, arrow up, its tip on the axis. layoutScale() places
+   them across in pixels and merges them when they'd touch. */
+.time-slider-bubble {
+    --bs-tooltip-bg: var(--bs-primary);
+    --bs-tooltip-color: #fff;
+    --bs-tooltip-opacity: 1;
+    --bs-tooltip-font-size: 0.75rem;
+    --bs-tooltip-padding-y: 0.125rem;
+    --bs-tooltip-padding-x: 0.375rem;
+    position: absolute;
+    top: calc(var(--map-date-row) + var(--histogram-height) + var(--bs-tooltip-arrow-height));
+    margin: 0;
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+    font-weight: 600;
+    cursor: ew-resize;
+    touch-action: none;
+}
+
+/* A grab area beyond the small bubble, mostly upward (over the histogram)
+   so it doesn't reach the From/To inputs below; larger for touch */
+.time-slider-bubble::before {
+    content: "";
+    position: absolute;
+    inset: -0.5rem -0.25rem -0.125rem;
+}
+
+@media (pointer: coarse) {
+    .time-slider-bubble::before {
+        inset: -1rem -0.5rem -0.25rem;
+    }
+}
+
+/* Mid-drag the pointer can wander off the bubble; keep the resize cursor */
+.time-slider-plot.time-slider-dragging {
+    cursor: ew-resize;
+}
+
+.time-slider-bubble:focus {
+    outline: 0;
+}
+
+/* The focus ring follows the bubble's outline, arrow included: a wide
+   translucent stroke painted under the fill, so only its outer half shows */
+.time-slider-bubble:focus-visible .time-slider-bubble-shape {
+    stroke: rgba(var(--bs-primary-rgb), 0.35);
+    stroke-width: 0.5rem;
+    paint-order: stroke;
+}
+
+.time-slider-bubble:hover .time-slider-bubble-shape,
+.time-slider-dragging .time-slider-bubble-shape {
+    filter: brightness(0.9);
+}
+
+/* The bubble's body and arrow, in place of Bootstrap's background and
+   arrow: one SVG outline from the tip's height down, drawn by layoutScale()
+   (time_slider_bubble.ts). Pushed toward an end, the arrow's outer side flows
+   into the rounded corner rather than overhanging it. One shape, so its edge
+   is antialiased once, with no seam where arrow meets body. The text sits on
+   top. */
+.time-slider-bubble-shape {
+    position: absolute;
+    top: calc(-1 * var(--bs-tooltip-arrow-height));
+    left: 0;
+    width: 100%;
+    height: calc(100% + var(--bs-tooltip-arrow-height));
+    overflow: visible;
+    fill: var(--bs-tooltip-bg);
+}
+
+.time-slider-bubble .tooltip-inner {
+    position: relative;
+    background-color: transparent;
+}
+
+/* The map date's handle: a warning-colored bubble above the histogram, arrow
+   down (layoutScale() flips its shape and sets its top), with a line of the
+   same color through the histogram to its year. Its grab area reaches down
+   over the histogram rather than up out of the plot. */
+.time-slider-bubble.time-slider-map-date {
+    --bs-tooltip-bg: var(--bs-warning);
+    --bs-tooltip-color: #000;
+    top: 0;
+}
+
+.time-slider-bubble.time-slider-map-date::before {
+    inset: -0.125rem -0.25rem -0.5rem;
+}
+
+@media (pointer: coarse) {
+    .time-slider-bubble.time-slider-map-date::before {
+        inset: -0.25rem -0.5rem -1rem;
+    }
+}
+
+.time-slider-map-date:focus-visible .time-slider-bubble-shape {
+    stroke: rgba(var(--bs-warning-rgb), 0.45);
+}
+
+/* Over the histogram's bars */
+.time-slider-map-date-marker {
+    position: absolute;
+    z-index: 1;
+    width: 1px;
+    background-color: var(--bs-warning);
+    pointer-events: none;
+}
+
+/* Four-digit years: hide the number spinners and center the text */
+.time-slider-year {
+    text-align: center;
+    -moz-appearance: textfield;
+    appearance: textfield;
+}
+
+.time-slider-year::-webkit-outer-spin-button,
+.time-slider-year::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+}

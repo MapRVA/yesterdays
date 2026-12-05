@@ -18,6 +18,8 @@ export interface PrimaryLayerData {
   is_default: boolean;
   attribution?: string;
   image_handler?: ImageHandlerKey;
+  // A time-enabled style (OpenHistoricalMap) filtered to the map date
+  date_filtered?: boolean;
 }
 
 export interface OverlayLayerData {
@@ -75,6 +77,8 @@ export interface ResolvedLayerControlOptions {
 interface BaseLayerCommon {
   name: string;
   isDefault: boolean;
+  // Filtered to the map date while active (see components/map_date)
+  dateFiltered: boolean;
   // Adds whatever sources/layers the base layer needs; re-run after a style swap
   setupLayer: () => void;
   activate: () => void;

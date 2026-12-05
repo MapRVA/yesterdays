@@ -25,6 +25,14 @@ The _centerline_ option enables a dashed line in the map interface which extends
 In the image viewer, the same dashed line is rendered down the center of the image.
 This feature makes it easier to align an image on the map by following the centerline's path.
 
+### OpenHistoricalMap
+
+The map's layers menu includes [OpenHistoricalMap](https://www.openhistoricalmap.org/), a community map of places as they were at a given time.
+While it's selected, the time slider gains a yellow **map date** handle above its histogram, which picks the year the map shows. It starts at 1900 (on an image's page, at the middle of the image's date range), and stays within the date range you've selected: moving a range handle past it pulls it along.
+On maps without a time slider, a smaller slider holding only the map date appears instead.
+
+How much OpenHistoricalMap shows for a given year depends on what its contributors have mapped there, so some places and periods may look sparse.
+
 ### Coordinate and Direction Inputs
 
 These text input fields allow you to manually enter a latitude, longitude, or direction for this image.

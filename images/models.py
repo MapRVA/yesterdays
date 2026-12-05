@@ -1,6 +1,7 @@
 import datetime
 import uuid
 
+from django.conf import settings
 from django.contrib.admin.utils import quote
 from django.contrib.auth.models import User
 from django.contrib.gis.db import models as gis_models
@@ -1292,6 +1293,18 @@ class Image(models.Model):
     def has_transform(self):
         """Whether this image has any rotation or mirror transform applied."""
         return self.rotation != 0 or self.mirror != "none"
+
+    @property
+    def map_date_year(self):
+        """The year a date-filtered base map (OpenHistoricalMap) starts at on
+        this image's page: the middle of its date range, kept within the time
+        slider's span. None for an undated image."""
+        if self.start_decdate is None or self.end_decdate is None:
+            return None
+        middle = (self.start_decdate + self.end_decdate) // 2
+        return min(
+            max(middle, settings.TIME_SLIDER_MIN_YEAR), timezone.now().year
+        )
 
     @property
     def display_permalink(self):

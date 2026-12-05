@@ -43,6 +43,9 @@ export interface MapDisplayConfig {
   attributionContainerId?: string | null;
   // Whether the date-range slider starts collapsed
   timeSliderCollapsed?: boolean;
+  // Year a date-filtered base layer (OpenHistoricalMap) starts at, in place
+  // of settings.MAP_DATE_DEFAULT_YEAR (e.g. the image's own date)
+  mapDateYear?: number | null;
 }
 
 // MapDisplayConfig after defaults are applied in initializeMap().
@@ -66,6 +69,7 @@ export interface ResolvedMapDisplayConfig {
   currentImageDirection: number | null;
   attributionContainerId: string | null;
   timeSliderCollapsed: boolean;
+  mapDateYear: number | null;
 }
 
 // Shared state threaded through the map_display modules for one map instance.

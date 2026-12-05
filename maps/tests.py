@@ -530,6 +530,43 @@ class MapLayerCleanTests(TestCase):
             layer.full_clean()
         self.assertIn("image_handler", ctx.exception.message_dict)
 
+    def test_style_layer_accepts_date_filter(self):
+        MapLayer(
+            name="Historical",
+            slug="historical",
+            type="style",
+            url=STYLE_URL,
+            date_filtered=True,
+        ).full_clean()
+
+    def test_date_filter_requires_style_type(self):
+        layer = MapLayer(
+            name="Streets",
+            slug="streets",
+            type="xyz",
+            url=XYZ_URL,
+            date_filtered=True,
+        )
+        with self.assertRaises(ValidationError) as ctx:
+            layer.full_clean()
+        self.assertIn("date_filtered", ctx.exception.message_dict)
+
+    def test_payload_includes_date_filter_only_when_set(self):
+        MapLayer.objects.create(
+            name="Historical",
+            slug="historical",
+            type="style",
+            url=STYLE_URL,
+            date_filtered=True,
+        )
+        MapLayer.objects.create(name="Streets", slug="streets", type="xyz", url=XYZ_URL)
+        layers = {
+            layer["slug"]: layer
+            for layer in _build_map_layers_data()["primary_layers"]
+        }
+        self.assertIs(layers["historical"]["date_filtered"], True)
+        self.assertNotIn("date_filtered", layers["streets"])
+
     def test_payload_includes_image_handler_only_when_set(self):
         MapLayer.objects.create(
             name="Americana",
@@ -697,6 +734,43 @@ class MapLayerCleanTests(TestCase):
         self.assertIn("polygon", ctx.exception.message_dict)
 
 
+class OpenHistoricalMapSeedMigrationTests(TransactionTestCase):
+    before = [("maps", "0011_maplayer_date_filtered")]
+    after = [("maps", "0012_seed_openhistoricalmap")]
+
+    def tearDown(self):
+        MigrationExecutor(connection).migrate(self.after)
+
+    def migrate(self, target):
+        executor = MigrationExecutor(connection)
+        executor.migrate(target)
+        return executor.loader.project_state(target).apps.get_model(
+            "maps", "MapLayer"
+        )
+
+    def test_seeds_a_date_filtered_global_style_layer(self):
+        self.migrate(self.before).objects.filter(slug="ohm").delete()
+        layer = self.migrate(self.after).objects.get(
+            slug="ohm", collection__isnull=True
+        )
+        self.assertEqual(layer.type, "style")
+        self.assertTrue(layer.date_filtered)
+        self.assertFalse(layer.is_default)
+        self.assertIn("OpenHistoricalMap", layer.attribution)
+
+    def test_keeps_an_existing_layer_with_the_slug(self):
+        old_model = self.migrate(self.before)
+        old_model.objects.filter(slug="ohm").delete()
+        old_model.objects.create(
+            name="Our OHM", slug="ohm", type="style", url=STYLE_URL
+        )
+        layer = self.migrate(self.after).objects.get(
+            slug="ohm", collection__isnull=True
+        )
+        self.assertEqual(layer.name, "Our OHM")
+        self.assertFalse(layer.date_filtered)
+
+
 class MapLayerFormTests(TestCase):
     def setUp(self):
         self.collection = LayerCollection.objects.create(name="Sanborn", slug="sanborn")
@@ -832,6 +906,30 @@ class MapLayerFormTests(TestCase):
                 form = MapLayerForm(self._data(image_handler="americana", **overrides))
                 self.assertTrue(form.is_valid(), form.errors)
                 self.assertEqual(form.cleaned_data["image_handler"], "")
+
+    def test_global_style_keeps_date_filter(self):
+        form = MapLayerForm(
+            self._data(
+                slug="historical",
+                collection="",
+                type="style",
+                url=STYLE_URL,
+                date_filtered="on",
+            )
+        )
+        self.assertTrue(form.is_valid(), form.errors)
+        self.assertIs(form.save().date_filtered, True)
+
+    def test_hidden_date_filter_is_dropped(self):
+        cases = {
+            "raster": {"slug": "global", "collection": "", "type": "xyz", "url": XYZ_URL},
+            "collection": {"slug": "sheet"},
+        }
+        for label, overrides in cases.items():
+            with self.subTest(label):
+                form = MapLayerForm(self._data(date_filtered="on", **overrides))
+                self.assertTrue(form.is_valid(), form.errors)
+                self.assertIs(form.cleaned_data["date_filtered"], False)
 
     def test_bound_polygon_survives_other_errors(self):
         polygon = Polygon.from_bbox((-77.48, 37.50, -77.40, 37.58))

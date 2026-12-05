@@ -1,4 +1,5 @@
 import type maplibregl from "maplibre-gl";
+import "../../../styles/components/time-slider.css";
 import { LAYER_IDS, SOURCE_IDS } from "./layer_ids";
 import {
   computeYearHistogram,
@@ -6,6 +7,7 @@ import {
   type TimeSliderHistogramSource,
 } from "./time_slider_histogram";
 import { bubblePath } from "./time_slider_bubble";
+import { mapDate } from "../map_date";
 
 // A layer the slider filters by date range. requiresDirection and extraFilter
 // reproduce the layer's base filter, which setFilter() overwrites wholesale.
@@ -53,17 +55,25 @@ const FILTER_INTERVAL_MS = 250;
 // across the two phases: the first phase takes the accelerating half and the
 // second the decelerating half, so the motion carries through from one phase
 // to the next instead of settling to a stop between them. The height phase's
-// halves are set in map-display.css.
+// halves are set in time-slider.css.
 const EASE_IN_HALF = "cubic-bezier(0.42, 0, 0.71, 0.5)";
 const EASE_OUT_HALF = "cubic-bezier(0.29, 0.5, 0.58, 1)";
 
 // One end of the selected range
-type Handle = "start" | "end";
+type RangeHandle = "start" | "end";
+// A slider handle: either end of the range, or the map date (the year a
+// date-filtered base layer such as OpenHistoricalMap shows)
+type Handle = RangeHandle | "mapDate";
 
 export interface TimeSliderOptions {
   // Whether the card starts collapsed. Collapsed by default, since it crowds
   // a small embedded map; the full /map/ page opens it.
   collapsed?: boolean;
+  // "range" (the default) filters images by a date range, adding the map
+  // date as a third handle while a date-filtered base layer is active.
+  // "mapDate" is the compact slider for maps without image filtering: just
+  // the scale and the map date's handle (see components/map_date).
+  mode?: "range" | "mapDate";
 }
 
 /**
@@ -82,6 +92,11 @@ export class TimeSliderControl implements maplibregl.IControl {
   _targets: TimeSliderTarget[];
   _histogramSource: TimeSliderHistogramSource;
   _defaultCollapsed: boolean;
+  _mode: "range" | "mapDate";
+  // Whether the page shows the range (see setVisible). Hidden, a range
+  // slider still shows the map date, compactly, while it's in use.
+  _rangeVisible = true;
+  _title!: HTMLElement;
   _map: maplibregl.Map | undefined;
   _outerContainer!: HTMLDivElement;
   // The selected years
@@ -97,12 +112,21 @@ export class TimeSliderControl implements maplibregl.IControl {
   // The year bubbles (the handles), and the scale's end labels
   _startBubble!: HTMLElement;
   _endBubble!: HTMLElement;
+  // The map date's handle, above the histogram with its arrow pointing down,
+  // and its line through the histogram; shown while a date-filtered base
+  // layer is active
+  _mapDateBubble!: HTMLElement;
+  _mapDateMarker!: HTMLElement;
+  _mapDateRow!: HTMLElement;
+  _mapDateInput!: HTMLInputElement;
+  _mapDatePill!: HTMLElement;
+  _unsubscribeMapDate: (() => void) | undefined;
   // Whether the bubbles have merged into one (the start bubble) giving the
   // whole range, because they'd otherwise touch
   _merged = false;
   // The end the keyboard moves: the one last focused or dragged. A merged
   // bubble stands for both ends, so it remembers which.
-  _activeHandle: Handle = "start";
+  _activeHandle: RangeHandle = "start";
   _minLabel!: HTMLElement;
   _maxLabel!: HTMLElement;
   // The selected range, shown in the header while collapsed with a filter set
@@ -146,7 +170,7 @@ export class TimeSliderControl implements maplibregl.IControl {
     mapId: string,
     targets: TimeSliderTarget[] = DEFAULT_TIME_SLIDER_TARGETS,
     histogramSource: TimeSliderHistogramSource = DEFAULT_HISTOGRAM_SOURCE,
-    { collapsed = true }: TimeSliderOptions = {},
+    { collapsed = true, mode = "range" }: TimeSliderOptions = {},
   ) {
     this._minYear = window.TIME_SLIDER_MIN_YEAR ?? DEFAULT_MIN_YEAR;
     this._maxYear = new Date().getFullYear();
@@ -156,12 +180,14 @@ export class TimeSliderControl implements maplibregl.IControl {
     this._targets = targets;
     this._histogramSource = histogramSource;
     this._defaultCollapsed = collapsed;
+    this._mode = mode;
   }
 
   onAdd(map: maplibregl.Map) {
     this._map = map;
     this._outerContainer = document.createElement("div");
     this._outerContainer.className = "maplibregl-ctrl time-slider-ctrl";
+    const compact = this._mode === "mapDate";
 
     const collapsed = this._defaultCollapsed;
     this._outerContainer.classList.toggle("time-slider-collapsed", collapsed);
@@ -180,13 +206,16 @@ export class TimeSliderControl implements maplibregl.IControl {
                 aria-expanded="${collapsed ? "false" : "true"}"
                 aria-controls="${bodyId}">
           <i class="fas fa-calendar-days text-primary-emphasis" aria-hidden="true"></i>
-          <span class="fw-semibold">Filter by date range</span>
+          <span class="fw-semibold" data-role="title"></span>
           <span class="badge rounded-pill text-bg-primary time-slider-pill" data-role="pill" hidden></span>
+          <span class="badge rounded-pill text-bg-warning time-slider-pill" data-role="map-date-pill"
+                title="Map date" hidden></span>
           <i class="fas fa-chevron-up time-slider-chevron ms-auto" aria-hidden="true"></i>
         </button>
         <div class="collapse ${collapsed ? "" : "show"}" id="${bodyId}">
           <div class="card-body p-2">
             <div class="time-slider-plot" data-role="plot" style="--half-bin: ${span ? 0.5 / span : 0}">
+              <div class="time-slider-map-date-marker" data-role="map-date-marker" aria-hidden="true" hidden></div>
               <div class="time-slider-histogram" data-role="histogram" aria-hidden="true">
                 <svg viewBox="0 0 ${span} 1" preserveAspectRatio="none">
                   <clipPath id="${clipId}">
@@ -215,8 +244,13 @@ export class TimeSliderControl implements maplibregl.IControl {
                    aria-valuemin="${min}" aria-valuemax="${max}" aria-valuenow="${max}">
                 <svg class="time-slider-bubble-shape" preserveAspectRatio="none" aria-hidden="true"><path></path></svg><div class="tooltip-inner"></div>
               </div>
+              <div class="tooltip show time-slider-bubble time-slider-map-date" data-role="map-date-bubble"
+                   role="slider" tabindex="0" aria-label="Map date" aria-orientation="horizontal"
+                   aria-valuemin="${min}" aria-valuemax="${max}" hidden>
+                <svg class="time-slider-bubble-shape" preserveAspectRatio="none" aria-hidden="true"><path></path></svg><div class="tooltip-inner"></div>
+              </div>
             </div>
-            <div class="input-group input-group-sm mt-1">
+            <div class="input-group input-group-sm mt-1" data-role="range-row">
               <span class="input-group-text">From</span>
               <input type="number" class="form-control time-slider-year" data-role="start-input"
                      min="${min}" max="${max}" value="${min}" inputmode="numeric" aria-label="Start year">
@@ -227,6 +261,11 @@ export class TimeSliderControl implements maplibregl.IControl {
                       title="Show all dates" aria-label="Show all dates">
                 <i class="fas fa-undo" aria-hidden="true"></i>
               </button>
+            </div>
+            <div class="input-group input-group-sm mt-1" data-role="map-date-row" hidden>
+              <span class="input-group-text">Map date</span>
+              <input type="number" class="form-control time-slider-year" data-role="map-date-input"
+                     min="${min}" max="${max}" inputmode="numeric" aria-label="Map date">
             </div>
           </div>
         </div>
@@ -242,6 +281,12 @@ export class TimeSliderControl implements maplibregl.IControl {
     this._resetButton = q("reset");
     this._startBubble = q("start-bubble");
     this._endBubble = q("end-bubble");
+    this._mapDateBubble = q("map-date-bubble");
+    this._mapDateMarker = q("map-date-marker");
+    this._mapDateRow = q("map-date-row");
+    this._mapDateInput = q("map-date-input");
+    this._mapDatePill = q("map-date-pill");
+    this._title = q("title");
     this._minLabel = q("min-label");
     this._maxLabel = q("max-label");
     this._pill = q("pill");
@@ -266,10 +311,21 @@ export class TimeSliderControl implements maplibregl.IControl {
     });
     this._resizeObserver.observe(this._outerContainer);
 
-    map.on("moveend", this._markStale);
-    map.on("sourcedata", this._onSourceData);
-    map.on("idle", this._onIdle);
+    if (!compact) {
+      map.on("moveend", this._markStale);
+      map.on("sourcedata", this._onSourceData);
+      map.on("idle", this._onIdle);
+    }
     map.on("resize", this._onResize);
+
+    // The map date: shown as a third handle while a date-filtered base layer
+    // is active, and kept within the selected range
+    const controller = mapDate(map);
+    if (!compact) {
+      controller.attachFullSlider(this);
+      controller.setBounds(this._startYear, this._endYear);
+    }
+    this._unsubscribeMapDate = controller.subscribe(() => this.updateView());
 
     this.setupEventListeners();
     this.updateView();
@@ -286,18 +342,26 @@ export class TimeSliderControl implements maplibregl.IControl {
     this._endInput.addEventListener("change", () => {
       this.setRange(null, this.parseYear(this._endInput, this._maxYear), "end");
     });
+    this._mapDateInput.addEventListener("change", () => {
+      const year = this.parseYear(this._mapDateInput, this.mapDateYear);
+      this.moveHandle("mapDate", year);
+      // A typed year outside the range is clamped; show where it landed
+      this._mapDateInput.value = String(this.mapDateYear);
+    });
 
     this.setupDrag();
 
     const bubbles = [
       [this._startBubble, "start"],
       [this._endBubble, "end"],
+      [this._mapDateBubble, "mapDate"],
     ] as const;
     for (const [bubble, handle] of bubbles) {
       bubble.addEventListener("keydown", (e) => this.onBubbleKeydown(e, handle));
       // Focusing a bubble picks its end for the keyboard, except the merged
       // bubble, which keeps whichever end was picked already
       bubble.addEventListener("focus", () => {
+        if (handle === "mapDate") return;
         if (handle === "end" || !this._merged) this._activeHandle = handle;
       });
     }
@@ -390,6 +454,11 @@ export class TimeSliderControl implements maplibregl.IControl {
     return span ? (year - this._minYear) / span : 0;
   }
 
+  // The map date's year (the default before the slider is on a map)
+  get mapDateYear(): number {
+    return this._map ? mapDate(this._map).year : this._minYear;
+  }
+
   parseYear(input: HTMLInputElement, fallback: number): number {
     const year = parseInt(input.value, 10);
     return Number.isNaN(year) ? fallback : year;
@@ -432,7 +501,9 @@ export class TimeSliderControl implements maplibregl.IControl {
       // natively (it's focused below, without a focus ring)
       e.preventDefault();
 
-      if (!this._merged) {
+      if (bubble === this._mapDateBubble) {
+        handle = "mapDate";
+      } else if (!this._merged) {
         handle = bubble === this._endBubble ? "end" : "start";
       } else if (this._startYear === this._endYear) {
         handle = null;
@@ -440,10 +511,15 @@ export class TimeSliderControl implements maplibregl.IControl {
         const rect = bubble.getBoundingClientRect();
         handle = e.clientX < rect.left + rect.width / 2 ? "start" : "end";
       }
-      if (handle) this._activeHandle = handle;
+      if (handle && handle !== "mapDate") this._activeHandle = handle;
 
       const { left, width } = this.yearAxis();
-      const year = handle === "end" ? this._endYear : this._startYear;
+      const year =
+        handle === "mapDate"
+          ? this.mapDateYear
+          : handle === "end"
+            ? this._endYear
+            : this._startYear;
       grabOffset = e.clientX - (left + this.yearFraction(year) * width);
       downX = e.clientX;
       dragging = true;
@@ -471,10 +547,21 @@ export class TimeSliderControl implements maplibregl.IControl {
   }
 
   // The usual slider keys: arrows step a year, Page Up/Down a decade, and
-  // Home/End jump to the first and last years
+  // Home/End jump to the first and last years (for the map date beside a
+  // shown range, the first and last selected years, which bound it)
   onBubbleKeydown(e: KeyboardEvent, bubbleHandle: Handle) {
-    const handle = this._merged ? this._activeHandle : bubbleHandle;
-    const year = handle === "start" ? this._startYear : this._endYear;
+    const handle: Handle =
+      bubbleHandle === "mapDate"
+        ? "mapDate"
+        : this._merged
+          ? this._activeHandle
+          : bubbleHandle;
+    const year =
+      handle === "mapDate"
+        ? this.mapDateYear
+        : handle === "start"
+          ? this._startYear
+          : this._endYear;
     let next: number;
     switch (e.key) {
       case "ArrowLeft":
@@ -492,22 +579,29 @@ export class TimeSliderControl implements maplibregl.IControl {
         next = year + 10;
         break;
       case "Home":
-        next = this._minYear;
+        next = handle === "mapDate" && !this.compact ? this._startYear : this._minYear;
         break;
       case "End":
-        next = this._maxYear;
+        next = handle === "mapDate" && !this.compact ? this._endYear : this._maxYear;
         break;
       default:
         return;
     }
     e.preventDefault();
-    this._activeHandle = handle;
+    if (handle !== "mapDate") this._activeHandle = handle;
     this.moveHandle(handle, next);
   }
 
   moveHandle(handle: Handle, year: number) {
-    if (handle === "start") this.setRange(year, null, "start");
-    else this.setRange(null, year, "end");
+    if (handle === "mapDate") {
+      // Clamped into the selected range by the controller, which then
+      // updates this slider through its subscription
+      if (this._map) mapDate(this._map).setYear(year);
+    } else if (handle === "start") {
+      this.setRange(year, null, "start");
+    } else {
+      this.setRange(null, year, "end");
+    }
   }
 
   /**
@@ -515,7 +609,9 @@ export class TimeSliderControl implements maplibregl.IControl {
    * under the histogram with its arrow on its year's tick; near either end it
    * slides inward to stay within the plot's width, lining up with the From/To
    * inputs; when the two would touch they merge into one bubble giving the
-   * range. An end label hides under any bubble.
+   * range. An end label hides under any bubble. The map date's bubble, when
+   * shown, sits in its own row above the histogram, its arrow pointing down
+   * at a line through the histogram to its year.
    *
    * Everything is snapped to device pixels: each 1px tick fills a whole
    * column, and each arrow tip is aimed at its column's center. Left to the
@@ -545,10 +641,13 @@ export class TimeSliderControl implements maplibregl.IControl {
       el.style.left = `${plotBox.left + x(year) - 0.5 - scaleLeft}px`;
     }
 
+    // `tipY`, if given, flips the bubble upside down (arrow down) and places
+    // it vertically, with the arrow's tip that far below the plot's top
     const place = (
       bubble: HTMLElement,
       text: string,
       center: number,
+      tipY?: number,
     ): [number, number] => {
       const inner = bubble.querySelector<HTMLElement>(".tooltip-inner")!;
       const shape = bubble.querySelector<SVGSVGElement>(".time-slider-bubble-shape")!;
@@ -574,12 +673,21 @@ export class TimeSliderControl implements maplibregl.IControl {
       // arrow is twice as wide as it is tall.
       shape.style.top = "";
       shape.style.height = "";
+      // Measured unflipped (a flip moves its box)
+      shape.style.transform = "";
       const arrowHeight =
         inner.getBoundingClientRect().top - shape.getBoundingClientRect().top;
       const above = Math.ceil(arrowHeight * dpr) / dpr;
       shape.style.top = `${-above}px`;
       shape.style.height = `${h + above}px`;
       shape.setAttribute("viewBox", `0 ${-above} ${w} ${h + above}`);
+      if (tipY !== undefined) {
+        // Mirrored about the body's middle, the arrow points down from
+        // under the body, its tip `above` below the bubble's box
+        shape.style.transformOrigin = `0 ${above + h / 2}px`;
+        shape.style.transform = "scaleY(-1)";
+        bubble.style.top = `${tipY - h - above}px`;
+      }
       shape.firstElementChild!.setAttribute(
         "d",
         bubblePath(center - left, {
@@ -593,6 +701,41 @@ export class TimeSliderControl implements maplibregl.IControl {
       return [left, left + w];
     };
 
+    const boxes = this.compact ? [] : this.layoutRangeBubbles(place, x, gap);
+
+    if (!this._mapDateBubble.hidden) {
+      // The arrow's tip lands on the histogram's top (on the axis when
+      // there's no histogram), and the line runs from there to the axis
+      const tipY = (this.compact ? this._scale : this._histogram).offsetTop;
+      const year = this.mapDateYear;
+      const center = x(year);
+      place(this._mapDateBubble, String(year), center, tipY);
+      this._mapDateMarker.style.left = `${center - 0.5}px`;
+      this._mapDateMarker.style.top = `${tipY}px`;
+      this._mapDateMarker.style.height = `${this._scale.offsetTop - tipY}px`;
+    }
+    this.updateBubbleAria();
+
+    // The end labels sit flush with the plot's edges
+    const ends: [HTMLElement, number, number][] = [
+      [this._minLabel, 0, this._minLabel.offsetWidth],
+      [this._maxLabel, width - this._maxLabel.offsetWidth, width],
+    ];
+    for (const [label, from, to] of ends) {
+      const covered = boxes.some(([l, r]) => from < r + gap && to > l - gap);
+      label.style.visibility = covered ? "hidden" : "";
+    }
+  }
+
+  /**
+   * Place the range's two bubbles, merging them when they'd touch, and
+   * return the boxes they cover. `place` and `x` are layoutScale()'s.
+   */
+  layoutRangeBubbles(
+    place: (bubble: HTMLElement, text: string, center: number) => [number, number],
+    x: (year: number) => number,
+    gap: number,
+  ): [number, number][] {
     const start = this._startYear;
     const end = this._endYear;
     const startX = x(start);
@@ -607,7 +750,6 @@ export class TimeSliderControl implements maplibregl.IControl {
       const text = start === end ? String(start) : `${start}–${end}`;
       boxes = [place(this._startBubble, text, (startX + endX) / 2)];
     }
-    this.updateBubbleAria();
 
     // Keep focus on the bubble standing for the active end: the merged
     // bubble takes it from the hidden end bubble, and gives it back when they
@@ -622,16 +764,7 @@ export class TimeSliderControl implements maplibregl.IControl {
     ) {
       this._endBubble.focus({ preventScroll: true });
     }
-
-    // The end labels sit flush with the plot's edges
-    const ends: [HTMLElement, number, number][] = [
-      [this._minLabel, 0, this._minLabel.offsetWidth],
-      [this._maxLabel, width - this._maxLabel.offsetWidth, width],
-    ];
-    for (const [label, from, to] of ends) {
-      const covered = boxes.some(([l, r]) => from < r + gap && to > l - gap);
-      label.style.visibility = covered ? "hidden" : "";
-    }
+    return boxes;
   }
 
   // The bubbles' slider values. The merged bubble reports the end the
@@ -652,13 +785,14 @@ export class TimeSliderControl implements maplibregl.IControl {
       this._startBubble.removeAttribute("aria-valuetext");
     }
     this._endBubble.setAttribute("aria-valuenow", String(end));
+    this._mapDateBubble.setAttribute("aria-valuenow", String(this.mapDateYear));
   }
 
   // Recount and redraw the histogram if the view or data changed since the
   // last count. Skipped while collapsed or hidden, since nobody can see it.
   refreshHistogram() {
     const map = this._map;
-    if (!map || !this._histogramStale) return;
+    if (!map || !this._histogramStale || this.compact) return;
     if (!this._body.classList.contains("show")) return;
     if (this._outerContainer.style.display === "none") return;
     this._histogramStale = false;
@@ -692,7 +826,12 @@ export class TimeSliderControl implements maplibregl.IControl {
     }
     this._startYear = s;
     this._endYear = e;
-    this.updateView();
+    // Pulls the map date along if the range now excludes it (updating the
+    // view through the subscription); otherwise update it here
+    const map = this._map;
+    const year = this.mapDateYear;
+    if (map && !this.compact) mapDate(map).setBounds(s, e);
+    if (this.mapDateYear === year) this.updateView();
     this.scheduleFilter();
   }
 
@@ -742,10 +881,28 @@ export class TimeSliderControl implements maplibregl.IControl {
     addTick(this._maxYear, "end");
   }
 
+  get mapDateEnabled(): boolean {
+    return Boolean(this._map && mapDate(this._map).enabled);
+  }
+
+  // Showing just the map date: always for the compact slider, and for a range
+  // slider whose range the page has hidden
+  get compact(): boolean {
+    return this._mode === "mapDate" || !this._rangeVisible;
+  }
+
   updateView() {
     const start = this._startYear;
     const end = this._endYear;
     const full = this.isFullRange;
+
+    // Shown while it has something to show: the range (if the page shows it)
+    // or the map date (while a date-filtered base layer is active)
+    const shown =
+      (this._mode === "range" && this._rangeVisible) || this.mapDateEnabled;
+    this._outerContainer.style.display = shown ? "" : "none";
+    this._outerContainer.classList.toggle("time-slider-compact", this.compact);
+    this._title.textContent = this.compact ? "Map date" : "Filter by date range";
 
     this._startInput.value = String(start);
     this._endInput.value = String(end);
@@ -753,7 +910,7 @@ export class TimeSliderControl implements maplibregl.IControl {
     this._resetButton.disabled = full;
 
     // An open end reads as "and earlier"/"and later", matching the filter
-    this._pill.hidden = full;
+    this._pill.hidden = full || this.compact;
     if (start === this._minYear) this._pill.textContent = `≤ ${end}`;
     else if (end === this._maxYear) this._pill.textContent = `≥ ${start}`;
     else if (start === end) this._pill.textContent = String(start);
@@ -761,6 +918,19 @@ export class TimeSliderControl implements maplibregl.IControl {
 
     for (const { el, year } of this._ticks) {
       el.classList.toggle("in-range", year >= start && year <= end);
+    }
+
+    const showMapDate = this.mapDateEnabled;
+    const mapDateYear = String(this.mapDateYear);
+    this._plot.classList.toggle("time-slider-has-map-date", showMapDate);
+    this._mapDateBubble.hidden = !showMapDate;
+    this._mapDateMarker.hidden = !showMapDate || this.compact;
+    this._mapDateRow.hidden = !showMapDate;
+    this._mapDatePill.hidden = !showMapDate;
+    if (showMapDate) {
+      this._mapDateInput.value = mapDateYear;
+      this._mapDatePill.textContent =
+        this.compact ? mapDateYear : `Map ${mapDateYear}`;
     }
 
     this.layoutScale();
@@ -816,16 +986,27 @@ export class TimeSliderControl implements maplibregl.IControl {
     this._markStale();
   }
 
-  // Show or hide the whole control (e.g. while the layers it filters are
-  // hidden). The filter state is preserved either way.
+  // Show or hide the range (e.g. while the layers it filters are hidden).
+  // The filter state is preserved either way. Hidden, the range stops
+  // bounding the map date, which stays shown on its own while in use.
   setVisible(visible: boolean) {
-    if (this._outerContainer) {
-      this._outerContainer.style.display = visible ? "" : "none";
-      if (visible) this.refreshHistogram();
+    this._rangeVisible = visible;
+    if (!this._outerContainer) return;
+    if (this._map && this._mode === "range") {
+      const controller = mapDate(this._map);
+      if (visible) controller.setBounds(this._startYear, this._endYear);
+      else controller.clearBounds();
     }
+    this.updateView();
+    if (visible) this.refreshHistogram();
   }
 
   onRemove() {
+    this._unsubscribeMapDate?.();
+    this._unsubscribeMapDate = undefined;
+    if (this._map && this._mode === "range") {
+      mapDate(this._map).detachFullSlider(this);
+    }
     this._resizeObserver?.disconnect();
     this._map?.getContainer().style.removeProperty("--time-slider-height");
     this._map?.off("moveend", this._markStale);

@@ -283,6 +283,10 @@ MAP_TILE_CLUSTER_MAX_ZOOM = int(os.getenv("MAP_TILE_CLUSTER_MAX_ZOOM", "8"))
 # reaches that end.
 TIME_SLIDER_MIN_YEAR = 1827
 
+# The year a date-filtered base layer (OpenHistoricalMap) starts at, clamped
+# into the time slider's selected range.
+MAP_DATE_DEFAULT_YEAR = 1900
+
 # Read database password from mounted secret if available
 db_password_file = os.getenv("DB_PASSWORD_FILE", "/etc/georef-db/password")
 if os.path.exists(db_password_file):

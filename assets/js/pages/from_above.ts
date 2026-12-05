@@ -12,6 +12,7 @@ import { imageGrid } from "../components/image_grid";
 import { initialMapStyle } from "../components/layer_control";
 import { styleImageHandlers } from "../components/layer_control/image_handlers";
 import { initialPrimaryLayer } from "../components/layer_control/initial_style";
+import { mapDate } from "../components/map_date";
 import { primaryColor } from "../components/map_display/colors";
 import "../components/map_display/pmtiles_protocol";
 import { initialMapView } from "../constants/map";
@@ -162,8 +163,13 @@ window.Alpine.data("aerialsPage", function (): AerialsPage {
         ...initialMapView(),
       });
       map = newMap;
-      // No LayerControl here, so attach the base layer's image handler directly
-      void styleImageHandlers(newMap).use(initialPrimaryLayer());
+      // No LayerControl here, so attach the base layer's image handler and
+      // date filter directly
+      const baseLayer = initialPrimaryLayer();
+      void styleImageHandlers(newMap).use(baseLayer);
+      mapDate(newMap).setEnabled(Boolean(baseLayer?.date_filtered), {
+        styleIsCurrent: true,
+      });
       newMap.addControl(new maplibregl.NavigationControl());
       newMap.addControl(new maplibregl.FullscreenControl());
 

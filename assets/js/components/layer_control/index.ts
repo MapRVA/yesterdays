@@ -52,6 +52,7 @@ import {
   rasterBaseLayerIds,
 } from "./initial_style";
 import { findBeforeLayerId, isOverlayLayerId } from "./layer_classification";
+import { mapDate } from "../map_date";
 import {
   createLayerOffcanvas,
   populateBaseLayerButtons,
@@ -139,6 +140,11 @@ export class LayerControl implements IControl {
     // The initial style was handed to the map's constructor and is still
     // loading, so its image handler is in place before tiles need images.
     void styleImageHandlers(map).use(this.initialLayer);
+    // Likewise its date filter, if it's time-enabled. Created here, the map
+    // date's controller also sees every later style load.
+    mapDate(map).setEnabled(Boolean(this.initialLayer?.date_filtered), {
+      styleIsCurrent: true,
+    });
 
     this.container = document.createElement("div");
     this.container.className =
@@ -303,6 +309,7 @@ export class LayerControl implements IControl {
         this.baseLayers[key] = {
           name: layer.name,
           isDefault: true,
+          dateFiltered: Boolean(layer.date_filtered),
           type: "style",
           url: layer.url,
           setupLayer: () => {},
@@ -314,6 +321,7 @@ export class LayerControl implements IControl {
         this.baseLayers[key] = {
           name: layer.name,
           isDefault: false,
+          dateFiltered: Boolean(layer.date_filtered),
           type: "style",
           url: layer.url,
           setupLayer: () => {},
@@ -326,6 +334,7 @@ export class LayerControl implements IControl {
         this.baseLayers[key] = {
           name: layer.name,
           isDefault: isInitial,
+          dateFiltered: false,
           type: tileType,
           sourceId,
           layerId,
@@ -388,6 +397,17 @@ export class LayerControl implements IControl {
     const currentLayer = this.currentBaseLayer
       ? this.baseLayers[this.currentBaseLayer]
       : undefined;
+    if (this.map) {
+      // Set before activating, which may start a style swap. The initial
+      // style is shown in place unless another style has replaced it.
+      const shownInPlace =
+        newLayer.type === "style" &&
+        newLayer.isDefault &&
+        !this.nonDefaultStyleActive;
+      mapDate(this.map).setEnabled(newLayer.dateFiltered, {
+        styleIsCurrent: shownInPlace,
+      });
+    }
     currentLayer?.deactivate();
     newLayer.activate();
     this.currentBaseLayer = newLayerKey;

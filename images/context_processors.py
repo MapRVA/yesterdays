@@ -25,6 +25,8 @@ def _build_map_layers_data():
             layer_data["attribution"] = layer.attribution
         if layer.image_handler:
             layer_data["image_handler"] = layer.image_handler
+        if layer.date_filtered:
+            layer_data["date_filtered"] = True
         primary_layers.append(layer_data)
 
     return {
@@ -53,6 +55,7 @@ def site_settings(request):
         "DIRECTORIES_ENABLED": settings.DIRECTORIES_ENABLED,
         "map_layers_json": json.dumps(_build_map_layers_data()),
         "time_slider_min_year": settings.TIME_SLIDER_MIN_YEAR,
+        "map_date_default_year": settings.MAP_DATE_DEFAULT_YEAR,
         "map_tile_cluster_max_zoom": settings.MAP_TILE_CLUSTER_MAX_ZOOM,
     }
 
