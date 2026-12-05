@@ -24,10 +24,8 @@ site_description = "Documentation for Yesterdays, a platform for georeferencing 
 # Read more: https://zensical.org/docs/setup/basics/#site_author
 site_author = "Yesterdays Contributors"
 
-# The site_url is the canonical URL for your site. When building online
-# documentation you should set this.
-# Read more: https://zensical.org/docs/setup/basics/#site_url
-#site_url = "https://www.example.com/"
+# The canonical URL for this docs site
+site_url = "https://docs.yesterdays.today/"
 
 repo_url = "https://github.com/MapRVA/yesterdays"
 repo_name = "MapRVA/yesterdays"
@@ -182,6 +180,11 @@ features = [
     # code for the current page.
     # https://zensical.org/docs/setup/repository/#code-actions
     #"content.action.view",
+
+    # With the llmstxt plugin enabled, this shows a "Copy as Markdown" button
+    # on every page that has a generated Markdown copy.
+    # https://zensical.org/docs/compatibility/mkdocs/plugins/#llmstxt
+    "content.action.copy",
 
     # Code annotations allow you to add an icon with a tooltip to your
     # code blocks to provide explanations at crucial points.
@@ -373,6 +376,70 @@ toggle.name = "Switch to system preference"
 #[[project.extra.social]]
 #icon = "fontawesome/brands/github"
 #link = "https://github.com/user/repo"
+
+# ----------------------------------------------------------------------------
+# The "llmstxt" plugin publishes /llms.txt (an index for LLMs and coding
+# agents), /llms-full.txt (all listed pages in one file) and a Markdown copy
+# of each listed page, converted from the rendered HTML.
+#
+# Read more: https://zensical.org/docs/compatibility/mkdocs/plugins/#llmstxt
+# ----------------------------------------------------------------------------
+[project.plugins.llmstxt]
+markdown_description = """
+Yesterdays is a community platform for cataloguing and georeferencing
+historical images (mostly photographs), placing each on the map where
+it was taken. These pages cover using the site, its public API, and
+administering an instance.
+"""
+full_output = "llms-full.txt"
+
+[project.plugins.llmstxt.sections]
+"Getting Started" = [
+  { "index.md" = "About the Yesterdays project, and how to donate" },
+  { "getting-started.md" = "A first look at an image, and a walkthrough of making a first georeference" },
+]
+"Usage Guide" = [
+  "usage/logging-in.md",
+  { "usage/organization.md" = "How images are organized into sources and collections, and what their metadata means" },
+  "usage/georeferencing.md",
+  "usage/search.md",
+  "usage/subjects.md",
+]
+"API" = [
+  { "dev/api/index.md" = "API overview: base URL, quick start, response format, pagination, filtering and ordering" },
+  { "dev/api/authentication.md" = "Authenticating API requests with OAuth 2.1 authorization codes and PKCE" },
+  "dev/api/apps.md",
+  "dev/api/sources.md",
+  "dev/api/collections.md",
+  "dev/api/images.md",
+  "dev/api/licenses.md",
+  "dev/api/users.md",
+  "dev/api/georeferences.md",
+  "dev/api/search.md",
+  "dev/api/subjects.md",
+  "dev/api/activity.md",
+  "dev/api/statistics.md",
+]
+"Administration" = [
+  { "admin/importing/index.md" = "Overview of process for admins to import images" },
+  "admin/importing/desktop.md",
+  "admin/image-management.md",
+  "admin/settings.md",
+]
+"Optional" = [
+  "licenses.md",
+  "contact.md",
+  { "dev/contributing/index.md" = "Contributing overview: reporting bugs, requesting features, and contributing code or docs" },
+  "dev/contributing/code.md",
+  "dev/contributing/documentation.md",
+  { "dev/deployment/index.md" = "Deployment overview: running your own instance on Kubernetes" },
+  "dev/deployment/helm-chart.md",
+  { "dev/deployment/auth.md" = "Configuring OpenStreetMap login for a deployment" },
+  "dev/deployment/hosting-images.md",
+  "dev/deployment/clip-service.md",
+  "other/similar-projects.md",
+  "other/oim-pmtiles.md",
+]
 
 [project.markdown_extensions.abbr]
 [project.markdown_extensions.admonition]
