@@ -47,6 +47,9 @@ docs = ["zensical~=0.1.5"]
 
 [tool.uv]
 default-groups = ["dev", "docs"]
+# Only CPython can run this project (psycopg[binary], pyvips[binary]); without
+# this, uv also resolves a PyPy fork, which has no psycopg-binary wheels.
+environments = ["platform_python_implementation == 'CPython'"]
 required-environments = [
     "sys_platform == 'linux' and platform_machine == 'x86_64'"
 ]
