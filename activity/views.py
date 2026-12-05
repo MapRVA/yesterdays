@@ -411,3 +411,79 @@ def get_activity_events(
     events.sort(key=lambda e: e[2], reverse=True)
 
     return events[:limit]
+
+
+# Which attribute of each event type's object holds its contributor's id.
+# Sitewide milestones and collection announcements aren't anyone's doing,
+# so they have no entry.
+EVENT_ACTOR_FIELDS = {
+    "group": "user_id",
+    "comment": "commented_by_id",
+    "milestone": "user_id",
+    "validation": "validated_by_id",
+    "subject": "user_id",
+    "new_subject": "user_id",
+}
+
+# How many pages get_activity_events_from_distinct_actors reads before
+# settling for repeats.
+DISTINCT_ACTOR_MAX_PAGES = 3
+
+
+def event_actor(event_type, event):
+    """The contributor behind an activity event, for telling events apart.
+
+    Returns ``("user", id)`` for a known user and ``"anonymous"`` for
+    activity with no user (anonymous georeferencing, pre-tracking subject
+    introductions) — all of which counts as one contributor, since the
+    people behind it can't be told apart. Events that aren't anyone's doing
+    (sitewide milestones, collection announcements) return None.
+    """
+    field = EVENT_ACTOR_FIELDS.get(event_type)
+    if field is None:
+        return None
+    user_id = getattr(event, field)
+    return "anonymous" if user_id is None else ("user", user_id)
+
+
+def get_activity_events_from_distinct_actors(limit, event_types=None, region=None):
+    """The latest ``limit`` events, at most one per contributor.
+
+    Keeps a short feed (the homepage's handful of cards) from being taken
+    over by whoever was busiest lately. Events with no contributor (see
+    event_actor) are always eligible. Reads the feed a few pages deep; if
+    that still doesn't turn up ``limit`` different contributors, the newest
+    skipped events fill the gaps, so a quiet site still shows a full set.
+
+    Returns (type, object, timestamp) tuples newest first, like
+    get_activity_events.
+    """
+    if limit <= 0:
+        return []
+    # Small pages: every group on a page prefetches all of its members.
+    page_size = limit * 4
+    chosen, skipped, seen = [], [], set()
+    before = None
+    for _ in range(DISTINCT_ACTOR_MAX_PAGES):
+        page = get_activity_events(
+            before=before, limit=page_size, event_types=event_types, region=region
+        )
+        for event in page:
+            actor = event_actor(event[0], event[1])
+            if actor is not None and actor in seen:
+                skipped.append(event)
+                continue
+            if actor is not None:
+                seen.add(actor)
+            chosen.append(event)
+            if len(chosen) == limit:
+                return chosen
+        if len(page) < page_size:
+            break
+        # Events sharing the last one's exact timestamp may be passed over;
+        # that's no loss when picking a few cards.
+        before = page[-1][2]
+
+    chosen.extend(skipped[: limit - len(chosen)])
+    chosen.sort(key=lambda e: e[2], reverse=True)
+    return chosen

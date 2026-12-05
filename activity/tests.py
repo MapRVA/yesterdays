@@ -34,7 +34,11 @@ from .models import (
     UserMilestone,
 )
 from .signals import _process_georeference
-from .views import get_activity_events
+from .views import (
+    event_actor,
+    get_activity_events,
+    get_activity_events_from_distinct_actors,
+)
 
 
 TEST_POINT = Point(-77.44, 37.54, srid=4326)
@@ -636,3 +640,110 @@ class ActivityRegionTests(TestCase):
         self.assertIn(self.source_region_image.pk, returned_image_ids)
         self.assertIn(self.other_image.pk, returned_image_ids)
         self.assertIn(self.regionless_image.pk, returned_image_ids)
+
+
+class DistinctActorEventsTests(TestCase):
+    """The homepage's few activity cards go to different contributors."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.busy = User.objects.create_user(username="busy", password="test")
+        cls.second = User.objects.create_user(username="second", password="test")
+        cls.third = User.objects.create_user(username="third", password="test")
+        cls.now = timezone.now()
+
+    def _ago(self, minutes):
+        return self.now - timedelta(minutes=minutes)
+
+    def _milestone(self, user, count, minutes_ago):
+        return UserMilestone.objects.create(
+            user=user, count=count, reached_at=self._ago(minutes_ago)
+        )
+
+    def _group(self, user, minutes_ago):
+        return GeoreferenceGroup.objects.create(
+            user=user,
+            started_at=self._ago(minutes_ago),
+            ended_at=self._ago(minutes_ago),
+            count=1,
+        )
+
+    def _objects(self, limit=3, event_types=None):
+        return [
+            event
+            for _type, event, _timestamp in get_activity_events_from_distinct_actors(
+                limit, event_types=event_types or {"group", "milestone", "sitewide"}
+            )
+        ]
+
+    def test_one_event_per_contributor_newest_first(self):
+        busy_latest = self._milestone(self.busy, 10, 1)
+        for count, minutes in ((25, 2), (50, 3), (100, 4)):
+            self._milestone(self.busy, count, minutes)
+        second = self._milestone(self.second, 10, 5)
+        third = self._group(self.third, 6)
+
+        self.assertEqual(self._objects(), [busy_latest, second, third])
+
+    def test_contributors_beyond_the_first_page_are_found(self):
+        # The first page (limit * 4 events) is all the busy contributor's.
+        busy_latest = self._group(self.busy, 1)
+        for minutes in range(2, 20):
+            self._group(self.busy, minutes)
+        second = self._group(self.second, 30)
+        third = self._group(self.third, 40)
+
+        self.assertEqual(self._objects(), [busy_latest, second, third])
+
+    def test_anonymous_activity_counts_as_one_contributor(self):
+        anonymous = self._group(None, 1)
+        self._group(None, 2)
+        busy = self._group(self.busy, 3)
+        second = self._group(self.second, 4)
+
+        self.assertEqual(self._objects(), [anonymous, busy, second])
+
+    def test_events_without_a_contributor_are_never_deduplicated(self):
+        first = SitewideMilestone.objects.create(count=100, reached_at=self._ago(1))
+        second = SitewideMilestone.objects.create(count=250, reached_at=self._ago(2))
+        busy = self._milestone(self.busy, 10, 3)
+        self._milestone(self.busy, 25, 4)
+
+        self.assertEqual(self._objects(), [first, second, busy])
+
+    def test_repeats_fill_in_when_contributors_run_out(self):
+        latest = self._milestone(self.busy, 10, 1)
+        middle = self._milestone(self.busy, 25, 2)
+        oldest = self._milestone(self.busy, 50, 3)
+        second = self._milestone(self.second, 10, 4)
+        self._milestone(self.busy, 100, 5)
+
+        self.assertEqual(self._objects(limit=4), [latest, middle, oldest, second])
+
+    def test_event_actor(self):
+        sitewide = SitewideMilestone.objects.create(count=100, reached_at=self.now)
+        self.assertEqual(
+            event_actor("milestone", self._milestone(self.busy, 10, 1)),
+            ("user", self.busy.pk),
+        )
+        self.assertEqual(event_actor("group", self._group(None, 1)), "anonymous")
+        self.assertIsNone(event_actor("sitewide", sitewide))
+
+    def test_global_home_spreads_cards_across_contributors(self):
+        self.addCleanup(cache.delete, "site_settings")
+        settings = SiteSettings.load()
+        settings.home_feed_show_georeferences = True
+        settings.home_feed_show_user_milestones = True
+        settings.save()
+        busy_latest = self._milestone(self.busy, 10, 1)
+        self._group(self.busy, 2)
+        self._milestone(self.busy, 25, 3)
+        second = self._group(self.second, 4)
+        third = self._milestone(self.third, 10, 5)
+
+        response = self.client.get(reverse("home"))
+
+        self.assertEqual(
+            [event for _type, event, _ts in response.context["activity_events"]],
+            [busy_latest, second, third],
+        )

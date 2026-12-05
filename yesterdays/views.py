@@ -9,7 +9,10 @@ from django.http import HttpResponse, JsonResponse
 from django.shortcuts import render
 from django.views.decorators.http import require_GET
 
-from activity.views import get_activity_events
+from activity.views import (
+    get_activity_events,
+    get_activity_events_from_distinct_actors,
+)
 from images.models import (
     UNDISPLAYED_IMAGE_FIELDS,
     AerialGeoreference,
@@ -379,7 +382,8 @@ def home(request):
                 "top_rated_image": get_top_rated_image(),  # og:image fallback
                 "region_summaries": get_region_summaries(),
                 "subjects_feature": get_subjects_feature(site_settings),
-                "activity_events": get_activity_events(
+                # One card per contributor, so a busy one can't fill them all.
+                "activity_events": get_activity_events_from_distinct_actors(
                     limit=GLOBAL_HOME_ACTIVITY_COUNT,
                     event_types=site_settings.home_feed_event_types,
                 ),
