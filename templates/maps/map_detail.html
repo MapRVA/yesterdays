@@ -100,7 +100,8 @@
         name: "{{ layer.name|escapejs }}",
         type: "{{ layer.type }}",
         url: "{{ layer.url|escapejs }}",
-        attribution: "{{ layer.attribution|escapejs }}"
+        attribution: "{{ layer.attribution|escapejs }}",
+        bounds: {% if layer_bounds %}{{ layer_bounds }}{% else %}null{% endif %}
     };
 </script>
 {% vite_asset 'assets/js/pages/map_detail.ts' %}

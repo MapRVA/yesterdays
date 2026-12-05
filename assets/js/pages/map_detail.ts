@@ -76,7 +76,10 @@ document.addEventListener("DOMContentLoaded", () => {
     container,
     attributionControl: ATTRIBUTION_CONTROL_OPTIONS,
     style: isStyleLayer ? layer.url : protomapsStyleUrl(),
-    ...initialMapView(),
+    // Frame the layer's extent; Global layers fall back to the region.
+    ...initialMapView(
+      layer.bounds ? { bounds: layer.bounds, maxZoom: 16 } : {},
+    ),
   });
 
   map.addControl(new maplibregl.NavigationControl());

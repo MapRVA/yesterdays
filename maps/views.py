@@ -140,6 +140,9 @@ def layer_detail(request, collection_slug, layer_slug):
     context = {
         "layer": layer,
         "rendered_description": rendered_description,
+        # [west, south, east, north] of the layer's extent, so the preview
+        # opens framed on the layer. Global layers have no extent.
+        "layer_bounds": list(layer.polygon.extent) if layer.polygon else None,
         "protomaps_api_key": settings.PROTOMAPS_API_KEY or "",
     }
     return render(request, "maps/map_detail.html", context)

@@ -57,6 +57,9 @@ declare global {
     type: MapLayerType;
     url: string;
     attribution: string;
+    // The layer's extent as [west, south, east, north]; null for Global
+    // layers, which have none.
+    bounds?: MapBounds | null;
   }
 
   // Initial state for the staff map layer edit page, serialized by
