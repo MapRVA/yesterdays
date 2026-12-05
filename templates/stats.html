@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% load django_vite %}
 
-{% block title %}{% if current_region %}Statistics for {{ current_region.short_name }}{% else %}Statistics{% endif %} - {{ block.super }}{% endblock %}
+{% block title %}{% if current_region %}Statistics for {{ current_region.short_name }}{% else %}Statistics{% endif %} – {{ block.super }}{% endblock %}
 
 {% block extra_css %}
 <style>
