@@ -3,7 +3,7 @@
 import type { GeoJSONSource } from "maplibre-gl";
 import { getCsrfToken } from "./csrf";
 import { emptyFeatureCollection } from "./geojson";
-import { updateJoystickHandle } from "./pin_direction";
+import { roundDirection, updateJoystickHandle } from "./pin_direction";
 import type { ActionResponse, GeoreferenceContext } from "./types";
 
 function submitButtonIdleLabel(ctx: GeoreferenceContext): string {
@@ -18,7 +18,9 @@ async function performSubmission(ctx: GeoreferenceContext): Promise<void> {
   const lat = parseFloat(els.latitudeInput.value);
   const lng = parseFloat(els.longitudeInput.value);
   const dir =
-    state.currentDirection !== null ? Math.round(state.currentDirection) : null;
+    state.currentDirection !== null
+      ? roundDirection(state.currentDirection)
+      : null;
   const notes = els.confidenceNotes.value.trim();
   const selectedConfidence = document.querySelector<HTMLInputElement>(
     'input[name="confidence"]:checked',

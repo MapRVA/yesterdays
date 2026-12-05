@@ -59,6 +59,11 @@ function normalizeDegrees(deg: number): number {
   return d < 0 ? d + 360 : d;
 }
 
+// Whole-degree direction in 0–359 (rounding 359.5+ wraps to 0, not 360).
+export function roundDirection(deg: number): number {
+  return normalizeDegrees(Math.round(deg));
+}
+
 // The pin's [lng, lat] from the coordinate inputs, or null if it isn't placed.
 function pinLngLat(ctx: GeoreferenceContext): [number, number] | null {
   if (!ctx.state.pinPlaced) return null;
@@ -192,7 +197,7 @@ export function updateDirection(
   state.currentDirection = direction;
 
   if (direction !== null) {
-    els.directionInput.value = Math.round(direction) + "°";
+    els.directionInput.value = roundDirection(direction) + "°";
     els.directionInput.classList.remove("inactive");
   } else {
     els.directionInput.value = "";
@@ -381,8 +386,7 @@ export function initCoordinateInputs(ctx: GeoreferenceContext): void {
     let direction = parseFloat(directionText);
 
     if (!isNaN(direction)) {
-      direction = direction % 360;
-      if (direction < 0) direction += 360;
+      direction = normalizeDegrees(direction);
 
       updateDirection(ctx, direction);
       setJoystickFromDirection(ctx, direction);
