@@ -3477,6 +3477,364 @@ class SearchRegionFilterTests(TestCase):
         self.assertEqual(ids, self.city_ids)
 
 
+class SearchCollectionFilterTests(TestCase):
+    """The search page's collection filter: ``collections=<ids>`` keeps images
+    from ANY of the listed collections, in every search mode.
+
+    Each endpoint builds its own SQL, so each gets its own test. Text search
+    also accepts the filter on its own, with no query, to browse a collection.
+    """
+
+    TOKEN = "riverbend"
+    ORIGIN_LAT = 37.53
+    ORIGIN_LON = -77.44
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(username="osm_coll", password="test")
+        cls.source = Source.objects.create(
+            name="Src",
+            slug="coll-filter-src",
+            url="https://example.com",
+            description="",
+            public=True,
+        )
+        cls.coll_a, cls.coll_b, cls.coll_c = (
+            Collection.objects.create(
+                source=cls.source,
+                name=name,
+                slug=slugify(name),
+                url="https://example.com",
+                public=True,
+            )
+            for name in ("Alpha", "Beta", "Gamma")
+        )
+        cls.img_a1 = cls._make_image("A one", cls.coll_a)
+        cls.img_a2 = cls._make_image("A two", cls.coll_a)
+        cls.img_b = cls._make_image("B one", cls.coll_b)
+        cls.img_c = cls._make_image("C one", cls.coll_c)
+
+        # bulk_create skips save(), which would fetch the item from Wikidata.
+        (item,) = WikidataItem.objects.bulk_create(
+            [WikidataItem(wikidata_id="Q999001", title="Bridge")]
+        )
+        cls.subject = Subject.objects.create(
+            title="Bridge", slug="bridge", wikidata_item=item
+        )
+        SubjectMapping.objects.create(image=cls.img_a1, subject=cls.subject)
+        SubjectMapping.objects.create(image=cls.img_b, subject=cls.subject)
+
+        cls.ab_ids = {cls.img_a1.id, cls.img_a2.id, cls.img_b.id}
+        cls.ab_param = f"{cls.coll_a.id},{cls.coll_b.id}"
+
+    @classmethod
+    def _make_image(cls, title, collection):
+        img = Image.objects.create(
+            collection=collection,
+            title=title,
+            permalink=f"https://img.example.com/{slugify(title)}.jpg",
+            description=f"A photograph of the {cls.TOKEN} district.",
+            embedding=[0.1] * settings.EMBEDDING_DIMENSION,
+        )
+        # 111 m north of the in-view origin, so every image has it in view.
+        Georeference.objects.create(
+            image=img,
+            point=Point(cls.ORIGIN_LON, 37.5310, srid=4326),
+            confidence="medium",
+            georeferenced_by=cls.user,
+        )
+        # Pick up the signal-computed is_searchable flag.
+        img.refresh_from_db()
+        return img
+
+    # -- text search ---------------------------------------------------------
+
+    def _text_search(self, **params):
+        resp = self.client.get("/api/v1/search/text/", params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def test_text_search_keeps_any_selected_collection(self):
+        data = self._text_search(q=self.TOKEN, collections=self.ab_param)
+        self.assertEqual({r["id"] for r in data["results"]}, self.ab_ids)
+        self.assertEqual(data["count"], len(self.ab_ids))
+
+    def test_text_search_combines_collections_with_subjects(self):
+        data = self._text_search(
+            q=self.TOKEN,
+            collections=self.ab_param,
+            with_subjects=str(self.subject.id),
+        )
+        self.assertEqual(
+            {r["id"] for r in data["results"]}, {self.img_a1.id, self.img_b.id}
+        )
+
+    def test_text_search_with_only_a_collection_filter_browses_it(self):
+        # No query text: every image in the collection, unranked.
+        data = self._text_search(collections=str(self.coll_a.id))
+        self.assertEqual(
+            [r["id"] for r in data["results"]],
+            sorted([self.img_a1.id, self.img_a2.id]),
+        )
+        self.assertEqual(data["count"], 2)
+        self.assertIsNone(data["results"][0]["similarity"])
+
+    def test_text_search_with_only_a_subject_filter_browses_it(self):
+        # Used to return nothing: an empty query's trigram distance is 1.0,
+        # which never passed the match threshold.
+        data = self._text_search(with_subjects=str(self.subject.id))
+        self.assertEqual(
+            {r["id"] for r in data["results"]}, {self.img_a1.id, self.img_b.id}
+        )
+
+    def test_text_search_filter_only_html_has_no_match_badge(self):
+        resp = self.client.get(
+            "/api/v1/search/text/",
+            {"collections": str(self.coll_a.id), "format": "html"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode()
+        self.assertIn(f'data-image-id="{self.img_a1.id}"', html)
+        self.assertNotIn("% match", html)
+
+    def test_text_search_without_query_or_filter_is_rejected(self):
+        resp = self.client.get("/api/v1/search/text/", {"collections": ""})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_text_search_rejects_malformed_collections(self):
+        resp = self.client.get(
+            "/api/v1/search/text/", {"q": self.TOKEN, "collections": "1,abc"}
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("collections", resp.json()["error"])
+
+    # -- semantic search -----------------------------------------------------
+
+    def _semantic_search(self, **params):
+        with patch(
+            "images.views.search.semantic._get_text_embedding",
+            return_value=[0.1] * settings.EMBEDDING_DIMENSION,
+        ):
+            return self.client.get("/api/v1/search/", {"q": self.TOKEN, **params})
+
+    def test_semantic_search_keeps_any_selected_collection(self):
+        resp = self._semantic_search(collections=self.ab_param)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual({r["id"] for r in resp.json()["results"]}, self.ab_ids)
+
+    def test_semantic_search_rejects_malformed_collections(self):
+        resp = self._semantic_search(collections="abc")
+        self.assertEqual(resp.status_code, 400)
+
+    # -- reverse image search ------------------------------------------------
+
+    def _reverse_search(self, **data):
+        buf = BytesIO()
+        PILImage.new("RGB", (2, 2)).save(buf, format="PNG")
+        upload = SimpleUploadedFile(
+            "query.png", buf.getvalue(), content_type="image/png"
+        )
+        self.client.force_login(self.user)
+        with patch(
+            "images.views.search.reverse_image._get_image_embedding",
+            return_value=[0.1] * settings.EMBEDDING_DIMENSION,
+        ):
+            return self.client.post(
+                "/api/v1/search/reverse/", {"image": upload, **data}
+            )
+
+    def test_reverse_search_keeps_any_selected_collection(self):
+        resp = self._reverse_search(collections=self.ab_param)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual({r["id"] for r in resp.json()["results"]}, self.ab_ids)
+
+    def test_reverse_search_rejects_malformed_collections(self):
+        resp = self._reverse_search(collections="abc")
+        self.assertEqual(resp.status_code, 400)
+
+    # -- in-view search ------------------------------------------------------
+
+    def _in_view(self, **params):
+        return self.client.get(
+            "/api/v1/search/in-view/",
+            {"lat": self.ORIGIN_LAT, "lon": self.ORIGIN_LON, **params},
+        )
+
+    def test_in_view_search_keeps_any_selected_collection(self):
+        resp = self._in_view(collections=self.ab_param)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual({r["id"] for r in resp.json()["results"]}, self.ab_ids)
+
+    def test_in_view_search_rejects_malformed_collections(self):
+        resp = self._in_view(collections="abc")
+        self.assertEqual(resp.status_code, 400)
+
+
+class CollectionAutocompleteTests(TestCase):
+    """``/api/v1/collections/autocomplete/``, behind the search page's
+    collection filter. Offers public collections with images in the navbar
+    region (rolled up through its sub-regions), matched fuzzily on the
+    collection's or its source's name."""
+
+    URL = "/api/v1/collections/autocomplete/"
+
+    @classmethod
+    def setUpTestData(cls):
+        city_item, state_item = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q43421", title="Richmond"),
+                WikidataItem(wikidata_id="Q1370", title="Virginia"),
+            ]
+        )
+        cls.city = make_region(
+            short_name="Richmond",
+            long_name="Richmond, Virginia",
+            slug="richmond",
+            wikidata_item=city_item,
+        )
+        cls.state = make_region(
+            short_name="Virginia",
+            long_name="Virginia",
+            slug="virginia",
+            wikidata_item=state_item,
+        )
+        RegionAncestor.objects.create(region=cls.city, ancestor=state_item)
+
+        museum = cls._make_source("Valentine Museum")
+        library = cls._make_source("Library of Virginia")
+        private_source = cls._make_source("Private Archive", public=False)
+
+        cls.postcards = cls._make_collection("Postcards", museum, cls.city, images=3)
+        cls.cards = cls._make_collection(
+            "Cards of Old Richmond", museum, cls.city, images=1
+        )
+        cls.aerials = cls._make_collection("Aerial Survey", library, cls.state, 2)
+        cls.hidden = cls._make_collection(
+            "Hidden Postcards", museum, cls.city, images=1, public=False
+        )
+        cls.in_private_source = cls._make_collection(
+            "Private Postcards", private_source, cls.city, images=1
+        )
+        cls.empty = cls._make_collection("Empty Postcards", museum, cls.city, 0)
+        # One postcard depicts the wider state rather than the city.
+        Image.objects.create(
+            collection=cls.postcards,
+            title="Statewide postcard",
+            permalink="https://img.example.com/statewide-postcard.jpg",
+            region=cls.state,
+        )
+
+        # The stats tables are refreshed on commit, which TestCase never does.
+        CollectionStats.refresh_for()
+        CollectionRegionStats.refresh_for()
+
+    @classmethod
+    def _make_source(cls, name, public=True):
+        return Source.objects.create(
+            name=name,
+            slug=slugify(name),
+            url="https://example.com",
+            description="",
+            public=public,
+        )
+
+    @classmethod
+    def _make_collection(cls, name, source, region, images, public=True):
+        collection = Collection.objects.create(
+            source=source,
+            name=name,
+            slug=slugify(name),
+            url="https://example.com",
+            public=public,
+            region=region,
+        )
+        for i in range(images):
+            Image.objects.create(
+                collection=collection,
+                title=f"{name} {i}",
+                permalink=f"https://img.example.com/{slugify(name)}-{i}.jpg",
+            )
+        return collection
+
+    def _get(self, region=None, **params):
+        if region is not None:
+            self.client.cookies[REGION_COOKIE_NAME] = region.slug
+        resp = self.client.get(self.URL, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ids(self, region=None, **params):
+        return [row["id"] for row in self._get(region, **params)]
+
+    def test_empty_query_lists_public_collections_with_images_by_size(self):
+        self.assertEqual(
+            self._ids(q=""),
+            [self.postcards.id, self.aerials.id, self.cards.id],
+        )
+
+    def test_response_shape(self):
+        self.assertEqual(
+            self._get(q="postcards")[0],
+            {
+                "id": self.postcards.id,
+                "name": "Postcards",
+                "source_name": "Valentine Museum",
+                "image_count": 4,
+            },
+        )
+
+    def test_region_scopes_the_list(self):
+        self.assertEqual(
+            self._ids(region=self.city), [self.postcards.id, self.cards.id]
+        )
+
+    def test_region_rolls_sub_regions_up(self):
+        self.assertEqual(
+            set(self._ids(region=self.state)),
+            {self.postcards.id, self.aerials.id, self.cards.id},
+        )
+
+    def test_image_count_is_regional(self):
+        counts = {row["id"]: row["image_count"] for row in self._get()}
+        self.assertEqual(counts[self.postcards.id], 4)
+        city_counts = {
+            row["id"]: row["image_count"] for row in self._get(region=self.city)
+        }
+        # The statewide postcard isn't in the city.
+        self.assertEqual(city_counts[self.postcards.id], 3)
+
+    def test_hides_non_public_and_empty_collections(self):
+        ids = self._ids(q="postcards")
+        self.assertEqual(ids[0], self.postcards.id)
+        for collection in (self.hidden, self.in_private_source, self.empty):
+            self.assertNotIn(collection.id, ids)
+
+    def test_typo_still_matches(self):
+        self.assertIn(self.postcards.id, self._ids(q="postcrds"))
+
+    def test_matches_source_name(self):
+        self.assertEqual(
+            set(self._ids(q="valentine")), {self.postcards.id, self.cards.id}
+        )
+
+    def test_prefix_outranks_substring(self):
+        # "Cards of Old Richmond" starts with the query; "Postcards" only
+        # contains it.
+        self.assertEqual(self._ids(q="cards")[:2], [self.cards.id, self.postcards.id])
+
+    def test_overlong_query_returns_nothing(self):
+        self.assertEqual(self._get(q="x" * 101), [])
+
+    def test_ids_lookup_ignores_region_but_not_visibility(self):
+        rows = self._get(region=self.city, ids=f"{self.aerials.id},{self.hidden.id}")
+        self.assertEqual([row["id"] for row in rows], [self.aerials.id])
+        self.assertEqual(rows[0]["image_count"], 2)
+
+    def test_ids_lookup_rejects_malformed_ids(self):
+        resp = self.client.get(self.URL, {"ids": "1,abc"})
+        self.assertEqual(resp.status_code, 400)
+
+
 class BulkImageFlagTests(TestCase):
     """The staff-only bulk endpoints that mark images "from above" (aerial) or
     "will not georeference". They report the number of images actually changed

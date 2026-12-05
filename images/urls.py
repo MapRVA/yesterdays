@@ -167,6 +167,11 @@ urlpatterns = [
         views.vector_tiles_endpoint,
         name="vector_tiles_unversioned",
     ),
+    path(
+        "api/v1/collections/autocomplete/",
+        views.collection_autocomplete,
+        name="collection_autocomplete",
+    ),
     path("api/v1/search/", views.semantic_search, name="semantic_search"),
     path("api/v1/search/text/", views.text_search, name="text_search"),
     path("api/v1/search/in-view/", views.in_view_search, name="in_view_search"),

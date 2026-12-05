@@ -1,12 +1,13 @@
-import autoComplete from "@tarekraafat/autocomplete.js";
-import "../../styles/components/autocomplete.css";
-
 // Import image grid component (includes bulk selection and modal functionality)
 import { imageGrid } from "../components/image_grid.js";
 import {
   createImagePointOverlay,
   imagePointOverlayLayerIds,
 } from "../components/image_point_overlay";
+import {
+  createMultiSelectAutocomplete,
+  createSubjectAutocomplete,
+} from "../components/multi_select_autocomplete";
 import { initPointPicker } from "../components/point_picker";
 
 /**
@@ -341,7 +342,56 @@ document.addEventListener("DOMContentLoaded", async function () {
     console.error("Error fetching subjects:", error);
   }
 
-  let selectedSubjects = [];
+  const subjectPicker = createSubjectAutocomplete({
+    input: document.getElementById("subjectSearchInput"),
+    pillContainer: document.getElementById("selected-subjects"),
+  });
+
+  const collectionsApi = window.filterConfig?.urls?.collectionsApi;
+  const collectionPicker = createMultiSelectAutocomplete({
+    input: document.getElementById("collectionSearchInput"),
+    pillContainer: document.getElementById("selected-collections"),
+    key: "name",
+    label: (collection) => collection.name,
+    // Collections are few enough that the most image-rich ones are worth
+    // offering before anything has been typed.
+    threshold: 0,
+    fetchSuggestions: async (query) => {
+      const url = new URL(collectionsApi, window.location.origin);
+      if (query) url.searchParams.set("q", query);
+      const response = await fetch(url);
+      if (!response.ok) {
+        throw new Error(`Collection autocomplete failed: ${response.status}`);
+      }
+      return response.json();
+    },
+    renderItem: (collection, matchHtml) => `
+      <span style="text-overflow: ellipsis; white-space: nowrap; overflow: hidden;">
+        ${matchHtml} <small class="text-muted ms-2">${escapeHtml(collection.source_name)}</small>
+      </span>
+      <span class="text-muted small text-nowrap ms-2">
+        ${collection.image_count.toLocaleString()} images
+      </span>`,
+  });
+
+  /** Labels for collection ids restored from a shared URL. */
+  async function resolveCollections(ids) {
+    let found = [];
+    try {
+      const url = new URL(collectionsApi, window.location.origin);
+      url.searchParams.set("ids", ids.join(","));
+      const response = await fetch(url);
+      if (response.ok) {
+        found = await response.json();
+      }
+    } catch (error) {
+      console.error("Error resolving collections:", error);
+    }
+    const byId = new Map(found.map((c) => [String(c.id), c]));
+    return ids.map(
+      (id) => byId.get(id) || { id, name: `Collection ${id}`, source_name: "" },
+    );
+  }
 
   const searchForm = document.getElementById("searchForm");
   const searchQuery = document.getElementById("searchQuery");
@@ -372,21 +422,7 @@ document.addEventListener("DOMContentLoaded", async function () {
 
   let uploadedImageFile = null;
 
-  function renderSelectedSubjects() {
-    const container = document.getElementById("selected-subjects");
-    container.innerHTML = selectedSubjects
-      .map(
-        (subject) => `
-            <span class="badge bg-primary d-flex align-items-center">
-                ${escapeHtml(subject.title)}
-                <button type="button" class="btn-close btn-close-white ms-2" aria-label="Remove" data-id="${subject.id}"></button>
-            </span>
-        `,
-      )
-      .join("");
-  }
-
-  function initializeFromURL() {
+  async function initializeFromURL() {
     const urlParams = new URLSearchParams(window.location.search);
 
     // The in-view inputs are filled before the mode is applied, so the picker
@@ -435,22 +471,29 @@ document.addEventListener("DOMContentLoaded", async function () {
     }
 
     // Handle subject params
+    const subjectsFromIds = (param) =>
+      urlParams
+        .get(param)
+        .split(",")
+        .filter(Boolean)
+        .map((id) => ({ id: id, title: subjectMap.get(id) || `ID: ${id}` }));
     if (urlParams.get("no_subjects") === "true") {
       document.getElementById("noSubjects").checked = true;
     } else if (urlParams.has("with_subjects")) {
       document.getElementById("withSubjects").checked = true;
-      const ids = urlParams.get("with_subjects").split(",");
-      selectedSubjects = ids
-        .map((id) => ({ id: id, title: subjectMap.get(id) || `ID: ${id}` }))
-        .filter((s) => s.title);
+      subjectPicker.setSelected(subjectsFromIds("with_subjects"));
     } else if (urlParams.has("without_subjects")) {
       document.getElementById("withoutSubjects").checked = true;
-      const ids = urlParams.get("without_subjects").split(",");
-      selectedSubjects = ids
-        .map((id) => ({ id: id, title: subjectMap.get(id) || `ID: ${id}` }))
-        .filter((s) => s.title);
+      subjectPicker.setSelected(subjectsFromIds("without_subjects"));
     }
-    renderSelectedSubjects();
+
+    // Handle collection params
+    const collectionIds = (urlParams.get("collections") || "")
+      .split(",")
+      .filter(Boolean);
+    if (collectionIds.length > 0) {
+      collectionPicker.setSelected(await resolveCollections(collectionIds));
+    }
     // Trigger change to hide/show subject input
     document
       .querySelector('input[name="subjectOptions"]:checked')
@@ -459,19 +502,20 @@ document.addEventListener("DOMContentLoaded", async function () {
     const subjectOption = document.querySelector(
       'input[name="subjectOptions"]:checked',
     ).value;
-    const hasSubjectFilter =
-      subjectOption === "none" || selectedSubjects.length > 0;
+    const hasListFilter =
+      subjectOption === "none" ||
+      subjectPicker.getSelected().length > 0 ||
+      collectionIds.length > 0;
 
     const hasInViewPoint =
       mode === IN_VIEW_MODE && urlParams.has("lat") && urlParams.has("lon");
 
-    if (urlParams.has("q") || hasSubjectFilter || hasInViewPoint) {
+    if (urlParams.has("q") || hasListFilter || hasInViewPoint) {
       const hasAdvanced =
         urlParams.has("start_year") ||
         urlParams.has("end_year") ||
         urlParams.has("georeferenced_only") ||
-        selectedSubjects.length > 0 ||
-        urlParams.has("no_subjects");
+        hasListFilter;
       if (hasAdvanced) {
         const advancedOptions = document.getElementById("advancedOptions");
         new bootstrap.Collapse(advancedOptions, { toggle: false }).show();
@@ -484,18 +528,6 @@ document.addEventListener("DOMContentLoaded", async function () {
     e.preventDefault();
     performSearch();
   });
-
-  document
-    .getElementById("selected-subjects")
-    .addEventListener("click", function (e) {
-      if (e.target.matches("button.btn-close")) {
-        const subjectId = e.target.dataset.id;
-        selectedSubjects = selectedSubjects.filter(
-          (s) => s.id.toString() !== subjectId,
-        );
-        renderSelectedSubjects();
-      }
-    });
 
   document.querySelectorAll('input[name="subjectOptions"]').forEach((radio) => {
     radio.addEventListener("change", function () {
@@ -721,7 +753,7 @@ document.addEventListener("DOMContentLoaded", async function () {
     const subjectOption = document.querySelector(
       'input[name="subjectOptions"]:checked',
     ).value;
-    const subjectIds = selectedSubjects.map((s) => s.id).join(",");
+    const subjectIds = subjectPicker.getIds().join(",");
 
     if (subjectOption === "none") {
       formData.append("no_subjects", "true");
@@ -734,6 +766,12 @@ document.addEventListener("DOMContentLoaded", async function () {
         formData.append("without_subjects", subjectIds);
         stateParams.set("without_subjects", subjectIds);
       }
+    }
+
+    const collectionIds = collectionPicker.getIds().join(",");
+    if (collectionIds) {
+      formData.append("collections", collectionIds);
+      stateParams.set("collections", collectionIds);
     }
 
     // Update search state for load more
@@ -802,7 +840,7 @@ document.addEventListener("DOMContentLoaded", async function () {
     const subjectOption = document.querySelector(
       'input[name="subjectOptions"]:checked',
     ).value;
-    const subjectIds = selectedSubjects.map((s) => s.id).join(",");
+    const subjectIds = subjectPicker.getIds().join(",");
 
     if (subjectOption === "none") {
       params.set("no_subjects", "true");
@@ -812,6 +850,11 @@ document.addEventListener("DOMContentLoaded", async function () {
       } else if (subjectOption === "without") {
         params.set("without_subjects", subjectIds);
       }
+    }
+
+    const collectionIds = collectionPicker.getIds().join(",");
+    if (collectionIds) {
+      params.set("collections", collectionIds);
     }
 
     return params;
@@ -890,8 +933,10 @@ document.addEventListener("DOMContentLoaded", async function () {
     const subjectOption = document.querySelector(
       'input[name="subjectOptions"]:checked',
     ).value;
-    const hasSubjectFilter =
-      subjectOption === "none" || selectedSubjects.length > 0;
+    const hasListFilter =
+      subjectOption === "none" ||
+      subjectPicker.getSelected().length > 0 ||
+      collectionPicker.getSelected().length > 0;
 
     // Handle reverse image search differently
     if (mode === "reverse") {
@@ -909,8 +954,8 @@ document.addEventListener("DOMContentLoaded", async function () {
       return;
     }
 
-    if (!query && !hasSubjectFilter) {
-      return; // Do not search if there is no query and no subject filter
+    if (!query && !hasListFilter) {
+      return; // Do not search without a query, subject or collection filter
     }
 
     // If query is empty, we must use the text search endpoint, as semantic search requires a query.
@@ -1059,12 +1104,14 @@ document.addEventListener("DOMContentLoaded", async function () {
 
     const radiusVal =
       mode === IN_VIEW_MODE && inViewRadius ? inViewRadius.value : "";
+    const selectedCollections = collectionPicker.getSelected();
 
     if (
       startYearVal ||
       endYearVal ||
       georeferencedOption !== "all" ||
-      radiusVal
+      radiusVal ||
+      selectedCollections.length > 0
     ) {
       let filters = [];
       if (radiusVal) {
@@ -1083,6 +1130,11 @@ document.addEventListener("DOMContentLoaded", async function () {
         filters.push("georeferenced only");
       } else if (georeferencedOption === "not_georeferenced") {
         filters.push("not georeferenced only");
+      }
+      if (selectedCollections.length === 1) {
+        filters.push(`in ${escapeHtml(selectedCollections[0].name)}`);
+      } else if (selectedCollections.length > 1) {
+        filters.push(`in ${selectedCollections.length} collections`);
       }
       filterSummary = ` (filtered: ${filters.join(", ")})`;
     }
@@ -1146,70 +1198,6 @@ document.addEventListener("DOMContentLoaded", async function () {
     div.textContent = text;
     return div.innerHTML;
   }
-
-  // Init Autocomplete
-  const subjectAutocomplete = new autoComplete({
-    selector: "#subjectSearchInput",
-    placeHolder: "Search for a subject by name...",
-    data: {
-      src: async (query) => {
-        try {
-          const source = await fetch(
-            `/api/v1/subjects/autocomplete/?q=${query}`,
-          );
-          const data = await source.json();
-          return data;
-        } catch (error) {
-          return error;
-        }
-      },
-      keys: ["title"],
-      cache: false,
-    },
-    resultItem: {
-      element: (item, data) => {
-        item.style =
-          "display: flex; justify-content: space-between; align-items: center;";
-        let description = data.value.description
-          ? data.value.description.substring(0, 40) + "..."
-          : "";
-        item.innerHTML = `
-                <span style=\"text-overflow: ellipsis; white-space: nowrap; overflow: hidden;\">
-                    ${data.match} <small class=\"text-muted ms-2\">${description}</small>
-                </span>
-                <span class=\"text-muted\" style=\"display: flex; align-items: center; font-size: 13px; font-weight: 100; text-transform: uppercase;\">
-                    ${data.value.wikidata_id || ""}
-                </span>`;
-      },
-    },
-    threshold: 2,
-    // The server does the (fuzzy) filtering and ranking; never drop or
-    // reorder results client-side. <mark> literal substring hits;
-    // typo-only hits render as plain text.
-    searchEngine: (query, record) => {
-      const idx = record.toLowerCase().indexOf(query.toLowerCase());
-      if (idx === -1) return record;
-      return (
-        record.slice(0, idx) +
-        "<mark>" +
-        record.slice(idx, idx + query.length) +
-        "</mark>" +
-        record.slice(idx + query.length)
-      );
-    },
-    events: {
-      input: {
-        selection: (event) => {
-          const selection = event.detail.selection.value;
-          if (!selectedSubjects.some((s) => s.id === selection.id)) {
-            selectedSubjects.push(selection);
-            renderSelectedSubjects();
-          }
-          subjectAutocomplete.input.value = "";
-        },
-      },
-    },
-  });
 
   initializeFromURL();
 });

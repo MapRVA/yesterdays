@@ -11,6 +11,7 @@ from psycopg import sql
 from regions.context_processors import get_current_region
 
 from ...models import Image
+from .filters import parse_id_list
 
 logger = logging.getLogger(__name__)
 
@@ -92,49 +93,29 @@ def text_search(request):
         request.GET.get("non_georeferenced_only", "false").lower() == "true"
     )
 
-    # Subject filtering parameters
-    with_subjects_str = request.GET.get("with_subjects")
-    without_subjects_str = request.GET.get("without_subjects")
+    # Subject and collection filtering parameters
     no_subjects = request.GET.get("no_subjects", "false").lower() == "true"
+    try:
+        with_subject_ids = parse_id_list(
+            request.GET.get("with_subjects"), "with_subjects"
+        )
+        without_subject_ids = parse_id_list(
+            request.GET.get("without_subjects"), "without_subjects"
+        )
+        collection_ids = parse_id_list(request.GET.get("collections"), "collections")
+    except ValueError as e:
+        return JsonResponse({"success": False, "error": str(e)}, status=400)
 
-    if not query and not any([with_subjects_str, without_subjects_str, no_subjects]):
+    if not query and not any(
+        [with_subject_ids, without_subject_ids, no_subjects, collection_ids]
+    ):
         return JsonResponse(
             {
                 "success": False,
-                "error": "A search query or subject filter is required.",
+                "error": "A search query, subject filter, or collection filter is required.",
             },
             status=400,
         )
-
-    with_subject_ids = []
-    if with_subjects_str:
-        try:
-            with_subject_ids = [
-                int(s_id) for s_id in with_subjects_str.split(",") if s_id.strip()
-            ]
-        except ValueError:
-            return JsonResponse(
-                {
-                    "success": False,
-                    "error": "Invalid with_subjects parameter. Must be comma-separated integers.",
-                },
-                status=400,
-            )
-
-    without_subject_ids = []
-    if without_subjects_str:
-        try:
-            without_subject_ids = [
-                int(s_id) for s_id in without_subjects_str.split(",") if s_id.strip()
-            ]
-        except ValueError:
-            return JsonResponse(
-                {
-                    "success": False,
-                    "error": "Invalid without_subjects parameter. Must be comma-separated integers.",
-                },
-                status=400,
-            )
 
     region = get_current_region(request)
 
@@ -197,6 +178,11 @@ def text_search(request):
                 )
                 sql_params["without_subject_ids"] = without_subject_ids
 
+        # Collection filtering: images from ANY of the selected collections
+        if collection_ids:
+            sql_where_conditions.append("i.collection_id = ANY(%(collection_ids)s)")
+            sql_params["collection_ids"] = collection_ids
+
         # Scope to the selected region (and the regions inside it), the same
         # resolution ImageQuerySet.in_region performs. where_clause feeds both
         # the count query and the page query, so both stay in sync.
@@ -209,8 +195,8 @@ def text_search(request):
         where_clause = " AND ".join(sql_where_conditions)
 
         # 2. Use Raw SQL for the complex trigram query for performance and control
-        with connection.cursor() as cursor:
-            # First, get total count of results that meet the threshold
+        if query:
+            # Total count of results that meet the threshold
             count_sql = sql.SQL("""
                 SELECT COUNT(i.id)
                 FROM images_image i
@@ -242,10 +228,7 @@ def text_search(request):
                     ) < %(threshold)s
             """).format(where_clause=sql.SQL(where_clause))
 
-            cursor.execute(count_sql, sql_params)
-            total_count = cursor.fetchone()[0]
-
-            # Now, get the paginated results
+            # The paginated results
             page_query = sql.SQL("""
                 SELECT
                     i.id, i.title, i.permalink, i.original_date, i.edtf_date,
@@ -286,6 +269,29 @@ def text_search(request):
                 ORDER BY distance ASC, i.id ASC
                 LIMIT %(limit)s OFFSET %(offset)s
             """).format(where_clause=sql.SQL(where_clause))
+        else:
+            # Filter-only browse (no query text): every trigram distance to an
+            # empty string is 1.0, which never passes the threshold, so skip
+            # ranking entirely and list the filtered images in id order.
+            count_sql = sql.SQL("""
+                SELECT COUNT(i.id)
+                FROM images_image i
+                WHERE {where_clause}
+            """).format(where_clause=sql.SQL(where_clause))
+            page_query = sql.SQL("""
+                SELECT
+                    i.id, i.title, i.permalink, i.original_date, i.edtf_date,
+                    NULL as distance
+                FROM images_image i
+                WHERE {where_clause}
+                ORDER BY i.id ASC
+                LIMIT %(limit)s OFFSET %(offset)s
+            """).format(where_clause=sql.SQL(where_clause))
+
+        with connection.cursor() as cursor:
+            cursor.execute(count_sql, sql_params)
+            total_count = cursor.fetchone()[0]
+
             cursor.execute(page_query, sql_params)
             rows = cursor.fetchall()
 
@@ -307,8 +313,12 @@ def text_search(request):
             if not image:
                 continue
 
-            similarity = 1.0 - float(distance)
-            similarity_score = round(similarity * 100)
+            # Filter-only browsing has no ranking, so no match score either.
+            if distance is None:
+                similarity = similarity_score = None
+            else:
+                similarity = 1.0 - float(distance)
+                similarity_score = round(similarity * 100)
 
             if return_html:
                 # For HTML format, store image object and similarity score

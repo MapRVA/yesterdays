@@ -22,6 +22,7 @@ from .api import (
 from .browse import (
     browse_aerials,
     browse_sources,
+    collection_autocomplete,
     collection_detail,
     image_detail,
     image_list,

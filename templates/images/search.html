@@ -25,6 +25,7 @@
         regionName: {% if current_region %}'{{ current_region.long_name|escapejs }}'{% else %}null{% endif %},
         urls: {
             subjectsApi: '{% url "subject_autocomplete" %}',
+            collectionsApi: '{% url "images:collection_autocomplete" %}',
             bulkAddSubject: '{% url "bulk_add_subject_to_images" %}',
             userAlbumsApi: '{% url "images:user_albums_api" %}',
             bulkAddToAlbum: '{% url "images:bulk_add_to_album" %}',
@@ -266,6 +267,21 @@
                                         <input type="text" id="subjectSearchInput" class="form-control" placeholder="Search for subjects to add...">
                                         <div id="selected-subjects" class="mt-2 d-flex flex-wrap gap-2">
                                             <!-- Selected subject pills will go here -->
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="row mt-3">
+                                <div class="col-12">
+                                    <label for="collectionSearchInput" class="form-label mb-0">Collections:</label>
+                                    <div class="form-text mt-0 mb-2">
+                                        Only show images from ANY of these collections{% if current_region %} (listing collections with images in {{ current_region.long_name }}){% endif %}.
+                                    </div>
+                                    <div class="position-relative">
+                                        <input type="text" id="collectionSearchInput" class="form-control" placeholder="Search for collections to add...">
+                                        <div id="selected-collections" class="mt-2 d-flex flex-wrap gap-2">
+                                            <!-- Selected collection pills will go here -->
                                         </div>
                                     </div>
                                 </div>

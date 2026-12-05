@@ -2,52 +2,12 @@
  * Filter Cards Component
  * Provides filtering UI for image lists with bulk actions
  */
-import autoComplete from "@tarekraafat/autocomplete.js";
-import "../../styles/components/autocomplete.css";
+import { createSubjectAutocomplete } from "./multi_select_autocomplete";
 
 // Global variables for filter state
-let selectedSubjects = [];
 let subjectMap = new Map();
-let subjectAutocomplete = null;
-
-/**
- * Escape HTML to prevent XSS
- */
-function escapeHtml(text) {
-  const div = document.createElement("div");
-  div.textContent = text;
-  return div.innerHTML;
-}
-
-/**
- * Render selected subjects as badges
- */
-function renderSelectedSubjects() {
-  const container = document.getElementById("selected-subjects");
-  if (!container) return;
-
-  container.innerHTML = selectedSubjects
-    .map(
-      (subject) => `
-            <span class="badge bg-secondary">
-                ${escapeHtml(subject.title)}
-                <button type="button" class="btn-close btn-close-white ms-1"
-                        aria-label="Remove" data-subject-id="${subject.id}"></button>
-            </span>
-        `,
-    )
-    .join("");
-}
-
-/**
- * Remove a subject from the selected list
- */
-function removeSubject(subjectId) {
-  selectedSubjects = selectedSubjects.filter(
-    (s) => s.id.toString() !== subjectId.toString(),
-  );
-  renderSelectedSubjects();
-}
+// The subject picker; created once the subject titles have loaded.
+let subjectPicker = null;
 
 /**
  * Update subject mode visibility
@@ -96,76 +56,17 @@ function updateGeoreferenceFilterText() {
 /**
  * Initialize subject autocomplete
  */
-function initSubjectAutocomplete() {
+function initSubjectAutocomplete(initialSubjects) {
   const input = document.getElementById("subjectSearchInput");
-  if (!input) return;
+  const pillContainer = document.getElementById("selected-subjects");
+  if (!input || !pillContainer) return;
 
-  subjectAutocomplete = new autoComplete({
-    selector: "#subjectSearchInput",
-    placeHolder: "Search for a subject by name...",
-    data: {
-      src: async (query) => {
-        try {
-          const source = await fetch(
-            `/api/v1/subjects/autocomplete/?q=${query}`,
-          );
-          const data = await source.json();
-          return data;
-        } catch (error) {
-          return error;
-        }
-      },
-      keys: ["title"],
-      cache: false,
-    },
-    resultItem: {
-      element: (item, data) => {
-        item.style =
-          "display: flex; justify-content: space-between; align-items: center;";
-        let description = data.value.description
-          ? data.value.description.substring(0, 40) + "..."
-          : "";
-        // Set when the query hit a Wikidata alias rather than the title.
-        const alias = data.value.matched_alias
-          ? ` <small class="text-muted">aka ${escapeHtml(data.value.matched_alias)}</small>`
-          : "";
-        item.innerHTML = `
-                    <span style="text-overflow: ellipsis; white-space: nowrap; overflow: hidden;">
-                        ${data.match}${alias} <small class="text-muted ms-2">${description}</small>
-                    </span>
-                    <span class="text-muted" style="display: flex; align-items: center; font-size: 13px; font-weight: 100; text-transform: uppercase;">
-                        ${data.value.wikidata_id || ""}
-                    </span>`;
-      },
-    },
-    threshold: 2,
-    // The server does the (fuzzy) filtering and ranking; never drop or
-    // reorder results client-side. <mark> literal substring hits;
-    // typo-only hits render as plain text.
-    searchEngine: (query, record) => {
-      const idx = record.toLowerCase().indexOf(query.toLowerCase());
-      if (idx === -1) return record;
-      return (
-        record.slice(0, idx) +
-        "<mark>" +
-        record.slice(idx, idx + query.length) +
-        "</mark>" +
-        record.slice(idx + query.length)
-      );
-    },
-    events: {
-      input: {
-        selection: (event) => {
-          const selection = event.detail.selection.value;
-          if (!selectedSubjects.some((s) => s.id === selection.id)) {
-            selectedSubjects.push(selection);
-            renderSelectedSubjects();
-          }
-          subjectAutocomplete.input.value = "";
-        },
-      },
-    },
+  subjectPicker = createSubjectAutocomplete({
+    input,
+    pillContainer,
+    pillClass: "badge bg-secondary d-flex align-items-center",
   });
+  subjectPicker.setSelected(initialSubjects);
 }
 
 /**
@@ -215,8 +116,8 @@ function applyFilters() {
     url.searchParams.set("no_subjects", "true");
     url.searchParams.delete("with_subjects");
     url.searchParams.delete("without_subjects");
-  } else if (selectedSubjects.length > 0) {
-    const subjectIds = selectedSubjects.map((s) => s.id).join(",");
+  } else if (subjectPicker && subjectPicker.getSelected().length > 0) {
+    const subjectIds = subjectPicker.getIds().join(",");
     if (subjectMode === "with") {
       url.searchParams.set("with_subjects", subjectIds);
       url.searchParams.delete("without_subjects");
@@ -279,29 +180,17 @@ export function initFilterCards() {
 
     // Initialize selected subjects from URL
     const urlParams = new URLSearchParams(window.location.search);
-    if (urlParams.has("with_subjects")) {
-      const ids = urlParams.get("with_subjects").split(",");
-      selectedSubjects = ids
-        .map((id) => ({
-          id: id,
-          title: subjectMap.get(id) || `ID: ${id}`,
-        }))
-        .filter((s) => s.title);
-    } else if (urlParams.has("without_subjects")) {
-      const ids = urlParams.get("without_subjects").split(",");
-      selectedSubjects = ids
-        .map((id) => ({
-          id: id,
-          title: subjectMap.get(id) || `ID: ${id}`,
-        }))
-        .filter((s) => s.title);
-    }
+    const subjectParam =
+      urlParams.get("with_subjects") || urlParams.get("without_subjects");
+    const initialSubjects = (subjectParam || "")
+      .split(",")
+      .filter(Boolean)
+      .map((id) => ({ id: id, title: subjectMap.get(id) || `ID: ${id}` }));
 
-    renderSelectedSubjects();
     updateGeoreferenceFilterText();
 
     // Initialize autocomplete
-    initSubjectAutocomplete();
+    initSubjectAutocomplete(initialSubjects);
   })();
 
   // Add event listeners for georeference status checkboxes
@@ -324,19 +213,6 @@ export function initFilterCards() {
       updateGeoreferenceFilterText,
     );
   }
-
-  // Handle subject removal from selected list
-  document.addEventListener("click", function (e) {
-    const closeBtn = e.target.closest(
-      "#selected-subjects button.btn-close, #selected-subjects .btn-close",
-    );
-    if (closeBtn) {
-      const subjectId = closeBtn.dataset.subjectId;
-      if (subjectId) {
-        removeSubject(subjectId);
-      }
-    }
-  });
 }
 
 // Expose functions globally for onclick handlers in HTML

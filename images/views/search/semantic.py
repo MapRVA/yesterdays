@@ -15,6 +15,7 @@ from regions.context_processors import get_current_region
 from ... import clip_client
 from ...embeddings import QUERY_VECTOR_SQL, VECTOR_SQL
 from ...models import Image
+from .filters import parse_id_list
 
 logger = logging.getLogger(__name__)
 
@@ -118,40 +119,18 @@ def semantic_search(request):
                 status=400,
             )
 
-    # Subject filtering parameters
-    with_subjects_str = request.GET.get("with_subjects")
-    without_subjects_str = request.GET.get("without_subjects")
+    # Subject and collection filtering parameters
     no_subjects = request.GET.get("no_subjects", "false").lower() == "true"
-
-    with_subject_ids = []
-    if with_subjects_str:
-        try:
-            with_subject_ids = [
-                int(s_id) for s_id in with_subjects_str.split(",") if s_id.strip()
-            ]
-        except ValueError:
-            return JsonResponse(
-                {
-                    "success": False,
-                    "error": "Invalid with_subjects parameter. Must be comma-separated integers.",
-                },
-                status=400,
-            )
-
-    without_subject_ids = []
-    if without_subjects_str:
-        try:
-            without_subject_ids = [
-                int(s_id) for s_id in without_subjects_str.split(",") if s_id.strip()
-            ]
-        except ValueError:
-            return JsonResponse(
-                {
-                    "success": False,
-                    "error": "Invalid without_subjects parameter. Must be comma-separated integers.",
-                },
-                status=400,
-            )
+    try:
+        with_subject_ids = parse_id_list(
+            request.GET.get("with_subjects"), "with_subjects"
+        )
+        without_subject_ids = parse_id_list(
+            request.GET.get("without_subjects"), "without_subjects"
+        )
+        collection_ids = parse_id_list(request.GET.get("collections"), "collections")
+    except ValueError as e:
+        return JsonResponse({"success": False, "error": str(e)}, status=400)
 
     region = get_current_region(request)
 
@@ -182,6 +161,15 @@ def semantic_search(request):
             # Raise pgvector's HNSW search depth from its default of 40.
             # Scoped to this transaction via SET LOCAL.
             cursor.execute("SET LOCAL hnsw.ef_search = %s", [settings.HNSW_EF_SEARCH])
+            if collection_ids:
+                # Small collection selections are planned exactly, via the
+                # collection_id index. Large ones use HNSW; this lets "Load
+                # More" keep paging past the first ef_search candidates.
+                cursor.execute("SET LOCAL hnsw.iterative_scan = strict_order")
+                cursor.execute(
+                    "SET LOCAL hnsw.max_scan_tuples = %s",
+                    [settings.HNSW_MAX_SCAN_TUPLES],
+                )
 
             # Build dynamic WHERE conditions and separate parameters
             where_conditions = ["embedding IS NOT NULL"]
@@ -231,6 +219,11 @@ def semantic_search(request):
                         "images_image.id NOT IN (SELECT image_id FROM images_subjectmapping WHERE subject_id = ANY(%s))"
                     )
                     where_params.append(without_subject_ids)
+
+            # Collection filtering: images from ANY of the selected collections
+            if collection_ids:
+                where_conditions.append("images_image.collection_id = ANY(%s)")
+                where_params.append(collection_ids)
 
             # Scope to the selected region (and the regions inside it), the
             # same resolution ImageQuerySet.in_region performs. Appended last
