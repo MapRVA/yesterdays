@@ -5,8 +5,8 @@ from django.core.cache import cache
 from django.db import connection
 from django.db.models import Avg, Count, Exists, F, Max, OuterRef
 from django.db.models.functions import TruncDate
-from django.http import HttpResponse, JsonResponse
-from django.shortcuts import render
+from django.http import Http404, HttpResponse, JsonResponse
+from django.shortcuts import redirect, render
 from django.views.decorators.http import require_GET
 
 from activity.views import (
@@ -587,6 +587,18 @@ def robots_txt(request):
         "Disallow: */polygonal-georeference/*",
     ]
     return HttpResponse("\n".join(lines), content_type="text/plain")
+
+
+def donate(request):
+    """Redirect to the external donation page set in Site Settings.
+
+    A temporary redirect, not a permanent one: the target is an admin
+    setting, and browsers would otherwise cache a stale destination.
+    """
+    donation_url = SiteSettings.load().donation_url
+    if not donation_url:
+        raise Http404("No donation page is configured.")
+    return redirect(donation_url)
 
 
 @require_GET

@@ -87,6 +87,13 @@ class SiteSettings(models.Model):
         null=True,
         help_text="Admin contact email, used for external API requests (e.g., Nominatim geocoder)",
     )
+    donation_url = models.URLField(
+        blank=True,
+        help_text=(
+            "External donation page that /donate redirects to. Leave empty "
+            "and /donate returns 404."
+        ),
+    )
     home_feed_item_count = models.PositiveSmallIntegerField(
         default=5,
         help_text="Number of recent activity items to show in the homepage feed embed",

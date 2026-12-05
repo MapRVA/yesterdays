@@ -51,6 +51,7 @@ def site_settings(request):
         "footer_content": site_settings_model.footer_content,
         "protomaps_api_key": settings.PROTOMAPS_API_KEY,
         "admin_email": site_settings_model.admin_email,
+        "donation_url": site_settings_model.donation_url,
         "tile_version": get_tile_version(),
         "DIRECTORIES_ENABLED": settings.DIRECTORIES_ENABLED,
         "map_layers_json": json.dumps(_build_map_layers_data()),

@@ -1316,6 +1316,13 @@ class SiteSettingsAdmin(admin.ModelAdmin):
             },
         ),
         (
+            "Donations",
+            {
+                "fields": ("donation_url",),
+                "description": "Where /donate sends visitors",
+            },
+        ),
+        (
             "Homepage Activity Feed",
             {
                 "fields": (

@@ -6479,3 +6479,49 @@ class ImageMapDateYearTests(TestCase):
     def test_undated_detail_page_keeps_the_default(self):
         response = self.get_detail_page(self.make_image())
         self.assertContains(response, "mapDateYear: null")
+
+
+class DonateRedirectTests(TestCase):
+    def setUp(self):
+        # SiteSettings.load() memoizes the row in the process-local cache,
+        # which outlives any one test and is not rolled back with the
+        # database.
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def test_redirects_to_the_configured_donation_page(self):
+        SiteSettings.objects.update_or_create(
+            pk=1, defaults={"donation_url": "https://example.org/give"}
+        )
+        response = self.client.get(reverse("donate"))
+        self.assertRedirects(
+            response,
+            "https://example.org/give",
+            status_code=302,
+            fetch_redirect_response=False,
+        )
+
+    def test_not_found_without_a_donation_page(self):
+        SiteSettings.objects.update_or_create(pk=1, defaults={"donation_url": ""})
+        self.assertEqual(self.client.get(reverse("donate")).status_code, 404)
+
+    def test_bare_path_reaches_the_redirect(self):
+        response = self.client.get("/donate")
+        self.assertRedirects(
+            response, "/donate/", status_code=301, fetch_redirect_response=False
+        )
+
+    def test_homepage_donate_button_uses_the_donation_page(self):
+        SiteSettings.objects.update_or_create(
+            pk=1, defaults={"donation_url": "https://example.org/give"}
+        )
+        response = self.client.get(reverse("home"))
+        self.assertTemplateUsed(response, "partials/global_home_trust.html")
+        self.assertContains(response, 'href="https://example.org/give"')
+        self.assertContains(response, "Donate to Yesterdays")
+
+    def test_homepage_hides_donate_button_without_a_donation_page(self):
+        SiteSettings.objects.update_or_create(pk=1, defaults={"donation_url": ""})
+        response = self.client.get(reverse("home"))
+        self.assertTemplateUsed(response, "partials/global_home_trust.html")
+        self.assertNotContains(response, "Donate to Yesterdays")
