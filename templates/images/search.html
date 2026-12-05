@@ -13,6 +13,35 @@
     .advanced-toggle[aria-expanded="true"] .fa-chevron-down {
         transform: rotate(180deg);
     }
+
+    /* Centre the icons, label and count on one line. Two classes, to
+       outrank Bootstrap's .btn display. */
+    .btn.advanced-toggle {
+        display: inline-flex;
+        align-items: center;
+    }
+
+    /* Active-filter count: a circle 1.3em of the button across, which
+       reads as the gear's size (a solid disc looks smaller than a toothed
+       glyph of equal height). The badge's own font is .75em, so that is
+       1.7333em here. Three classes, to outrank Bootstrap's .badge padding
+       and the 1px lift .btn .badge gives badges inside buttons. */
+    .btn.advanced-toggle .advanced-count {
+        top: 0;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        width: 1.7333em;
+        height: 1.7333em;
+        padding: 0;
+        line-height: 1;
+    }
+
+    /* Centre the digit itself, not the font's em box, whose descender space
+       otherwise leaves it sitting high in some browsers. */
+    .advanced-count-number {
+        text-box: trim-both cap alphabetic;
+    }
 </style>
 {% endblock %}
 
@@ -191,7 +220,8 @@
                     <div class="mt-3">
                         <button class="btn btn-outline-secondary btn-sm advanced-toggle" type="button" data-bs-toggle="collapse" data-bs-target="#advancedOptions" aria-expanded="false" aria-controls="advancedOptions">
                             <i class="fas fa-cog me-1"></i>Advanced Options
-                            <i class="fas fa-chevron-down ms-1"></i>
+                            <span id="advancedFilterCount" class="badge rounded-circle text-bg-warning ms-2 advanced-count d-none" aria-hidden="true"><span class="advanced-count-number"></span></span>
+                            <i class="fas fa-chevron-down ms-2"></i>
                         </button>
                     </div>
 

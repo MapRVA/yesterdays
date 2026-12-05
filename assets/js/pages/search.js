@@ -345,6 +345,7 @@ document.addEventListener("DOMContentLoaded", async function () {
   const subjectPicker = createSubjectAutocomplete({
     input: document.getElementById("subjectSearchInput"),
     pillContainer: document.getElementById("selected-subjects"),
+    onChange: () => updateAdvancedFilterCount(),
   });
 
   const collectionsApi = window.filterConfig?.urls?.collectionsApi;
@@ -356,6 +357,7 @@ document.addEventListener("DOMContentLoaded", async function () {
     // Collections are few enough that the most image-rich ones are worth
     // offering before anything has been typed.
     threshold: 0,
+    onChange: () => updateAdvancedFilterCount(),
     fetchSuggestions: async (query) => {
       const url = new URL(collectionsApi, window.location.origin);
       if (query) url.searchParams.set("q", query);
@@ -510,14 +512,11 @@ document.addEventListener("DOMContentLoaded", async function () {
     const hasInViewPoint =
       mode === IN_VIEW_MODE && urlParams.has("lat") && urlParams.has("lon");
 
+    // Values restored above were set in code, which fires no change events.
+    updateAdvancedFilterCount();
+
     if (urlParams.has("q") || hasListFilter || hasInViewPoint) {
-      const hasAdvanced =
-        urlParams.has("start_year") ||
-        urlParams.has("end_year") ||
-        urlParams.has("georeferenced_only") ||
-        hasListFilter;
-      if (hasAdvanced) {
-        const advancedOptions = document.getElementById("advancedOptions");
+      if (countActiveFilters() > 0) {
         new bootstrap.Collapse(advancedOptions, { toggle: false }).show();
       }
       performSearch();
@@ -818,6 +817,51 @@ document.addEventListener("DOMContentLoaded", async function () {
       </div>
     `;
   }
+
+  /**
+   * How many kinds of Advanced Options filter are narrowing the results:
+   * year range, georeferenced status, subjects, collections. Results per
+   * page doesn't count, since it hides nothing.
+   */
+  function countActiveFilters() {
+    const georeferencedOption = document.querySelector(
+      'input[name="georeferencedOptions"]:checked',
+    ).value;
+    const subjectOption = document.querySelector(
+      'input[name="subjectOptions"]:checked',
+    ).value;
+    return [
+      startYear.value || endYear.value,
+      georeferencedOption !== "all",
+      subjectOption === "none" || subjectPicker.getSelected().length > 0,
+      collectionPicker.getSelected().length > 0,
+    ].filter(Boolean).length;
+  }
+
+  /** Show the active-filter count on the Advanced Options button. */
+  function updateAdvancedFilterCount() {
+    const count = countActiveFilters();
+    const badge = document.getElementById("advancedFilterCount");
+    const toggle = badge.closest(".advanced-toggle");
+    badge.querySelector(".advanced-count-number").textContent = count
+      ? String(count)
+      : "";
+    badge.classList.toggle("d-none", count === 0);
+    // The badge is aria-hidden; a bare number would mean nothing read aloud.
+    if (count) {
+      toggle.setAttribute(
+        "aria-label",
+        `Advanced Options (${count} active filter${count === 1 ? "" : "s"})`,
+      );
+    } else {
+      toggle.removeAttribute("aria-label");
+    }
+  }
+
+  // Typing a year or picking a radio, with the panel open
+  const advancedOptions = document.getElementById("advancedOptions");
+  advancedOptions.addEventListener("input", updateAdvancedFilterCount);
+  advancedOptions.addEventListener("change", updateAdvancedFilterCount);
 
   /** Add the shared Advanced Options filters to a query string. */
   function appendFilterParams(params) {
