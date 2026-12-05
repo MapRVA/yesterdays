@@ -14,7 +14,6 @@ import { addCornerAttribution, mountExternalAttribution } from "./attribution";
 import { boundsFromAerialGeometry } from "./bounds";
 import { primaryColor, dangerColor } from "./colors";
 import { setupMapDataLayers } from "./data_layers";
-import { watchInitialFeatures } from "./features";
 import { registerImageInteractions } from "./interactions";
 import { LAYER_IDS, OVERLAY_LAYER_IDS } from "./layer_ids";
 import { installToggleOtherImages } from "./other_images_toggle";
@@ -25,6 +24,7 @@ import {
   POINTS_HISTOGRAM_SOURCE,
   TimeSliderControl,
 } from "./time_slider_control";
+import { zoomToContents } from "./zoom_to_contents";
 import type { ImageDisplayStyle } from "../layer_control/types";
 
 // The histogram counts the source behind the visible image layers: the
@@ -57,7 +57,7 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
     unboundedSearch = false,
     geolocate = false,
     aerialGeoreference = null,
-    zoomToContents = false,
+    contentBoundsUrl = null,
     directionImageUrl = null,
     currentImageDirection = null,
     attributionContainerId = null,
@@ -80,7 +80,7 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
     unboundedSearch,
     geolocate,
     aerialGeoreference,
-    zoomToContents,
+    contentBoundsUrl,
     directionImageUrl,
     currentImageDirection,
     attributionContainerId,
@@ -164,6 +164,9 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
     addCornerAttribution(map);
   }
 
+  // Fetched alongside the style and tiles rather than after them
+  void zoomToContents(ctx);
+
   // Map load handler
   map.on("load", async function () {
     // Add geocoder if requested
@@ -207,8 +210,6 @@ export function initializeMap(config: MapDisplayConfig): maplibregl.Map {
       map.addControl(timeSlider, "bottom-right");
       ctx.timeSlider = timeSlider;
     }
-
-    watchInitialFeatures(ctx);
 
     registerImageInteractions(ctx);
   });

@@ -156,6 +156,11 @@ urlpatterns = [
         views.vector_tiles_endpoint,
         name="vector_tiles",
     ),
+    path(
+        "api/v1/tiles/v<int:v>/bounds.json",
+        views.vector_tiles_bounds_endpoint,
+        name="vector_tiles_bounds",
+    ),
     # Third-party tile consumers likely won't use our cache-busting versioning:
     path(
         "api/v1/tiles/<int:z>/<int:x>/<int:y>.mvt",

@@ -5580,6 +5580,55 @@ class ImagePointTileTests(TestCase):
         # Null columns (original/EDTF dates here) are left out of the tile.
         self.assertEqual(set(high["properties"]), base | {"thumbnail", "confidence"})
 
+    def get_bounds(self, **params):
+        url = reverse("images:vector_tiles_bounds", kwargs={"v": 1})
+        response = self.client.get(url, params)
+        self.assertEqual(response.status_code, 200)
+        return response.json()["bbox"]
+
+    def assertBboxAlmostEqual(self, bbox, expected):
+        self.assertIsNotNone(bbox)
+        for actual, wanted in zip(bbox, expected, strict=True):
+            self.assertAlmostEqual(actual, wanted, places=6)
+
+    def test_bounds_are_exact_where_low_zoom_tiles_snap(self):
+        # A tight cluster (Riverside, CA) that the z0 tile snaps onto a single
+        # grid point kilometres away; the bounds must be the real points.
+        subject = Subject.objects.create(
+            title="Woman's Club",
+            wikidata_item=WikidataItem.objects.create(
+                wikidata_id="Q142153392", title="Woman's Club"
+            ),
+        )
+        for lon, lat in [(-117.376441, 33.979172), (-117.376879, 33.978437)]:
+            image = self.add_image((1920, 1920), point=Point(lon, lat))
+            SubjectMapping.objects.create(image=image, subject=subject)
+        self.add_image((1920, 1920))  # elsewhere, not of the subject
+        self.refresh_view()
+
+        self.assertBboxAlmostEqual(
+            self.get_bounds(subject=subject.pk),
+            [-117.376879, 33.978437, -117.376441, 33.979172],
+        )
+
+    def test_bounds_follow_tile_filters(self):
+        self.add_image(point=Point(-77.5, 37.5))
+        self.add_image(point=Point(-77.4, 37.6))
+        self.add_image(point=Point(-80.0, 40.0), collection=self.other_collection)
+        self.refresh_view()
+
+        self.assertBboxAlmostEqual(
+            self.get_bounds(collection=self.collection.pk),
+            [-77.5, 37.5, -77.4, 37.6],
+        )
+        self.assertBboxAlmostEqual(self.get_bounds(), [-80.0, 37.5, -77.4, 40.0])
+
+    def test_bounds_are_null_without_matching_images(self):
+        self.add_image()
+        self.refresh_view()
+
+        self.assertIsNone(self.get_bounds(collection=self.other_collection.pk))
+
 
 class ContributorFixturesMixin(StatsEventsMixin):
     """Users, regions, and georeference helpers for the contributor tests.

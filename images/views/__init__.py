@@ -16,6 +16,7 @@ from .api import (
     get_tile_version,
     osm_elements_vector_tiles_endpoint,
     polygonal_georeferences_at_point,
+    vector_tiles_bounds_endpoint,
     vector_tiles_endpoint,
 )
 from .browse import (

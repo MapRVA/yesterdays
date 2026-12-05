@@ -35,7 +35,9 @@ export interface MapDisplayConfig {
   unboundedSearch?: boolean;
   geolocate?: boolean;
   aerialGeoreference?: Polygon | MultiPolygon | null;
-  zoomToContents?: boolean;
+  // Bounds endpoint (images:vector_tiles_bounds) for the images the tiles
+  // show; when set, the map zooms to them once they arrive
+  contentBoundsUrl?: string | null;
   directionImageUrl?: string;
   currentImageDirection?: number | null;
   // Element to show the attribution in, outside the map (a caption under
@@ -64,7 +66,7 @@ export interface ResolvedMapDisplayConfig {
   unboundedSearch: boolean;
   geolocate: boolean;
   aerialGeoreference: Polygon | MultiPolygon | null;
-  zoomToContents: boolean;
+  contentBoundsUrl: string | null;
   directionImageUrl: string | null;
   currentImageDirection: number | null;
   attributionContainerId: string | null;

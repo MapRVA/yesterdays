@@ -47,6 +47,7 @@ document.addEventListener('DOMContentLoaded', function() {
     {% if disable_image_points %}
     const vectorTilesUrl = null;
     const allImagesUrl = null;
+    const contentBoundsUrl = null;
     {% elif show_other_images and image_id %}
     const baseUrlParams = new URLSearchParams();
     {% if enable_scale_filter %}
@@ -62,6 +63,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // Current image will be shown via GeoJSON, so vector tiles start hidden (null)
     const vectorTilesUrl = null;
+    const contentBoundsUrl = null;
     {% else %}
     const urlParams = new URLSearchParams();
 
@@ -92,6 +94,17 @@ document.addEventListener('DOMContentLoaded', function() {
     if (urlParams.toString()) {
         vectorTilesUrl += '?' + urlParams.toString();
     }
+
+    // Exact bounds of the same images, to zoom to (the tiles' own points are
+    // snapped to their grid, too coarse to fit to from a zoomed-out view)
+    {% if zoom_to_contents %}
+    let contentBoundsUrl = window.location.origin + '{% url "images:vector_tiles_bounds" v=tile_version %}';
+    if (urlParams.toString()) {
+        contentBoundsUrl += '?' + urlParams.toString();
+    }
+    {% else %}
+    const contentBoundsUrl = null;
+    {% endif %}
 
     const allImagesUrl = null;
     {% endif %}
@@ -155,7 +168,7 @@ document.addEventListener('DOMContentLoaded', function() {
         unboundedSearch: worldView,
         geolocate: {{ geolocate|yesno:"true,false,false" }},
         aerialGeoreference: {% if aerial_georeference %}{{ aerial_georeference.polygon.geojson|safe }}{% else %}null{% endif %},
-        zoomToContents: {{ zoom_to_contents|yesno:"true,false,false" }},
+        contentBoundsUrl: contentBoundsUrl,
         directionImageUrl: '{% static "images/surveillance-direction.png" %}',
         currentImageDirection: {% if current_image_direction is not None and current_image_direction != "" %}{{ current_image_direction }}{% else %}null{% endif %},
         attributionContainerId: {% if attribution_container_id %}'{{ attribution_container_id|escapejs }}'{% elif attribution_placement == 'map' %}null{% else %}mapId + '-attribution'{% endif %},

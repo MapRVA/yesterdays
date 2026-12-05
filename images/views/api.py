@@ -319,6 +319,29 @@ def bump_tile_version():
     return str(TileVersion.bump())
 
 
+def _image_point_filters(request):
+    """The image filters shared by the image_points tiles and their bounds.
+
+    Returns the keyword arguments for ``_image_point_conditions`` and whether
+    any filter is set.
+    """
+    region_qid = request.GET.get("region")
+    filters = {
+        "image_id": request.GET.get("image"),
+        "collection_id": request.GET.get("collection"),
+        "source_id": request.GET.get("source"),
+        "subject_id": request.GET.get("subject"),
+        "album_id": request.GET.get("album"),
+        "georeferenced_by": request.GET.get("georeferenced_by"),
+        "region": (
+            get_object_or_404(Region, wikidata_item__wikidata_id=region_qid)
+            if region_qid
+            else None
+        ),
+    }
+    return filters, any(filters.values())
+
+
 def vector_tiles_endpoint(request, z, x, y, v=None):
     """Return MVT vector tiles of georeferenced images.
 
@@ -335,47 +358,51 @@ def vector_tiles_endpoint(request, z, x, y, v=None):
     # Clients that need each image (ids, directions) at every zoom opt out of
     # low-zoom clustering. Not a filter: the tile still holds every image.
     points = request.GET.get("points", "").lower() in ("1", "true")
-    image_id = request.GET.get("image")
-    collection_id = request.GET.get("collection")
-    source_id = request.GET.get("source")
-    subject_id = request.GET.get("subject")
-    album_id = request.GET.get("album")
-    georeferenced_by = request.GET.get("georeferenced_by")
-
-    region_qid = request.GET.get("region")
-    region = (
-        get_object_or_404(Region, wikidata_item__wikidata_id=region_qid)
-        if region_qid
-        else None
-    )
-    is_filtered = any(
-        [
-            image_id,
-            collection_id,
-            source_id,
-            subject_id,
-            album_id,
-            georeferenced_by,
-            region,
-        ]
-    )
+    filters, is_filtered = _image_point_filters(request)
 
     mvt_data = _generate_tile(
-        z,
-        x,
-        y,
-        enable_scale_filter,
-        image_id,
-        collection_id,
-        source_id,
-        subject_id,
-        album_id,
-        georeferenced_by,
-        region=region,
-        points=points,
+        z, x, y, enable_scale_filter, points=points, **filters
     )
 
     return _make_tile_response(mvt_data, is_filtered, versioned=v is not None)
+
+
+def vector_tiles_bounds_endpoint(request, v):
+    """Return the exact bounds of the images the image_points tiles hold for
+    the same filters, as ``{"bbox": [west, south, east, north]}`` (null when
+    there are none).
+
+    Maps that zoom to their contents fit to this rather than to the features
+    of their first tiles: those are snapped to the tile grid, which at the
+    whole-world zoom is ~10 km, enough to miss a tight cluster entirely.
+    Cached like the tiles; it lives under the same tile version.
+    """
+    filters, is_filtered = _image_point_filters(request)
+    where_conditions, where_params = _image_point_conditions(**filters)
+    where_sql = " AND ".join(where_conditions) or "TRUE"
+
+    # Web Mercator maps each axis monotonically to longitude/latitude, so the
+    # transformed extent is the extent of the transformed points.
+    sql = f"""
+        SELECT ST_XMin(e), ST_YMin(e), ST_XMax(e), ST_YMax(e) FROM (
+            SELECT ST_Transform(
+                ST_SetSRID(ST_Extent(point_3857)::geometry, 3857), 4326
+            ) AS e
+            FROM public_georeferences_mvt
+            WHERE {where_sql}
+        ) extent
+        WHERE e IS NOT NULL
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(sql, where_params)
+        row = cursor.fetchone()
+
+    response = JsonResponse({"bbox": list(row) if row else None})
+    if is_filtered:
+        response["Cache-Control"] = "public, max-age=0, s-maxage=300"
+    else:
+        response["Cache-Control"] = "public, max-age=86400, s-maxage=604800"
+    return response
 
 
 def _make_tile_response(
@@ -419,38 +446,19 @@ _TILE_DETAIL_COLUMNS = (
 )
 
 
-def _generate_tile(
-    z,
-    x,
-    y,
-    enable_scale_filter,
-    image_id,
-    collection_id,
-    source_id,
-    subject_id,
-    album_id,
+def _image_point_conditions(
+    image_id=None,
+    collection_id=None,
+    source_id=None,
+    subject_id=None,
+    album_id=None,
     georeferenced_by=None,
     region=None,
-    points=False,
-) -> bytes:
-    """Generate MVT tile from database.
-
-    Up to MAP_TILE_CLUSTER_MAX_ZOOM (unless ``points``), images that land on
-    the same tile-grid cell with the same fuzzy dates become one feature with
-    a count ``n``. The client only ever sees the snapped cell, the heatmap
-    sums weight × n, and the date filter keeps or drops whole clusters, so the
-    map renders exactly as it would from the individual images.
-    """
-
-    # Build WHERE conditions for filtering
+):
+    """WHERE conditions (and their params) selecting the images in
+    public_georeferences_mvt that match the given filters."""
     where_conditions = []
     where_params = []
-
-    if enable_scale_filter:
-        min_scale = get_min_scale_for_zoom(z)
-        if min_scale is not None:
-            where_conditions.append("(scale >= %s OR scale = 0)")
-            where_params.append(min_scale)
 
     if image_id:
         where_conditions.append("image_id = %s")
@@ -506,6 +514,54 @@ def _generate_tile(
             "georeference_id IN (SELECT id FROM images_georeference WHERE georeferenced_by_id = %s)"
         )
         where_params.append(georeferenced_by)
+
+    return where_conditions, where_params
+
+
+def _generate_tile(
+    z,
+    x,
+    y,
+    enable_scale_filter,
+    image_id=None,
+    collection_id=None,
+    source_id=None,
+    subject_id=None,
+    album_id=None,
+    georeferenced_by=None,
+    region=None,
+    points=False,
+) -> bytes:
+    """Generate MVT tile from database.
+
+    Up to MAP_TILE_CLUSTER_MAX_ZOOM (unless ``points``), images that land on
+    the same tile-grid cell with the same fuzzy dates become one feature with
+    a count ``n``. The client only ever sees the snapped cell, the heatmap
+    sums weight × n, and the date filter keeps or drops whole clusters, so the
+    map renders exactly as it would from the individual images.
+    """
+
+    # Build WHERE conditions for filtering
+    where_conditions = []
+    where_params = []
+
+    if enable_scale_filter:
+        min_scale = get_min_scale_for_zoom(z)
+        if min_scale is not None:
+            where_conditions.append("(scale >= %s OR scale = 0)")
+            where_params.append(min_scale)
+
+    conditions, params = _image_point_conditions(
+        image_id=image_id,
+        collection_id=collection_id,
+        source_id=source_id,
+        subject_id=subject_id,
+        album_id=album_id,
+        georeferenced_by=georeferenced_by,
+        region=region,
+    )
+    where_conditions += conditions
+    where_params += params
 
     where_conditions.append("ST_Intersects(point_3857, envelope)")
 
