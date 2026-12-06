@@ -123,6 +123,15 @@ _NODE_LABELS = frozenset({"Entity", "Property"})
 # Region seeds (``closure_query(..., include_p131=True)``) get one extra
 # branch, ``_BRANCH_P131``, whose tail (``_TAIL_NAV_P131``) is the nav
 # profile plus wdt:P131 itself — see the branch's own comment.
+#
+# Predicate whitelists are spelled ``?p = a || ?p = b``, never
+# ``?p IN (a, b)``. SPARQL defines the two as equivalent, but QLever (the
+# WDQS v2 backend) apparently plans an ``IN`` list — and ``VALUES ?p`` —
+# as a scan of every triple with those predicates (rdfs:label alone has
+# hundreds of millions) before joining the closure's few entities.
+# Measured in December 2026: ~25s per closure with ``IN``, a timeout with
+# ``VALUES``, sub-second with ``=`` chains. Filters on ``lang(?o)`` don't
+# steer the planner and stay as ``IN``.
 # ---------------------------------------------------------------------------
 
 _TAIL_FULL = """\
@@ -131,14 +140,14 @@ _TAIL_FULL = """\
 
 _TAIL_NAV = """\
     ?entity ?p ?o .
-    FILTER(?p IN (rdfs:label, skos:altLabel, schema:description,
-                  wdt:P31, wdt:P279))
+    FILTER(?p = rdfs:label || ?p = skos:altLabel || ?p = schema:description ||
+           ?p = wdt:P31 || ?p = wdt:P279)
     {lang_filter}"""
 
 _TAIL_NAV_P131 = """\
     ?entity ?p ?o .
-    FILTER(?p IN (rdfs:label, skos:altLabel, schema:description,
-                  wdt:P31, wdt:P279, wdt:P131))
+    FILTER(?p = rdfs:label || ?p = skos:altLabel || ?p = schema:description ||
+           ?p = wdt:P31 || ?p = wdt:P279 || ?p = wdt:P131)
     {lang_filter}"""
 
 _BRANCH_SEED = (
@@ -225,8 +234,8 @@ _BRANCH_PROP_DESCRIPTORS = """\
     wd:{qid} ?claim ?claim_value .
     ?entity wikibase:directClaim ?claim .
     ?entity ?p ?o .
-    FILTER(?p IN (rdfs:label, wikibase:directClaim, wdt:P31, wdt:P1630,
-                  wdt:P1629))
+    FILTER(?p = rdfs:label || ?p = wikibase:directClaim || ?p = wdt:P31 ||
+           ?p = wdt:P1630 || ?p = wdt:P1629)
     {lang_filter}"""
 
 _BRANCH_SITELINK = """\

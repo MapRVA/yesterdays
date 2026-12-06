@@ -735,6 +735,15 @@ class ClosureQueryTests(SimpleTestCase):
         # pyoxigraph parses the query eagerly - a syntax error raises here.
         pyoxigraph.Store().query(closure_query("Q42"))
 
+    def test_predicate_whitelists_avoid_in(self):
+        # QLever (WDQS v2) runs FILTER(?p IN (...)) ~100x slower than the
+        # equivalent ``=`` chain; see the note above _TAIL_FULL.
+        for include_p131 in (False, True):
+            with self.subTest(include_p131=include_p131):
+                self.assertNotIn(
+                    "?p IN", closure_query("Q42", include_p131=include_p131)
+                )
+
 
 class ClosureQuerySemanticsTests(SimpleTestCase):
     """Run the closure CONSTRUCT against the in-memory fixture graph."""
