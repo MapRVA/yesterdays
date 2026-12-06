@@ -64,6 +64,7 @@ from images.models import (
     SiteSettings,
     Source,
     SubjectMapping,
+    TileVersion,
 )
 from images.tasks import (
     embed_image_url,
@@ -3955,6 +3956,274 @@ class BulkImageFlagTests(TestCase):
         self.client.force_login(self.staff)
         resp = self.client.get(self.FROM_ABOVE_URL)
         self.assertEqual(resp.status_code, 405)
+
+
+class BulkRegionChangeTests(StatsEventsMixin, TestCase):
+    """The staff-only bulk region endpoints: the preview that tells staff
+    which regions a selection is in (and whether each image sets its own or
+    inherits it), and the write that sets or clears the image-level region.
+
+    The collection inherits Richmond from its source; a second collection
+    sets San Antonio itself, and a third collection's source has no region.
+    """
+
+    PREVIEW_URL = "/api/v1/bulk/region/preview/"
+    SET_URL = "/api/v1/bulk/region/"
+
+    @classmethod
+    def setUpTestData(cls):
+        richmond_item, san_antonio_item, austin_item = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q43421", title="Richmond"),
+                WikidataItem(wikidata_id="Q975", title="San Antonio"),
+                WikidataItem(wikidata_id="Q16559", title="Austin"),
+            ]
+        )
+        cls.richmond = make_region(
+            short_name="Richmond",
+            long_name="Richmond, Virginia",
+            slug="richmond",
+            wikidata_item=richmond_item,
+        )
+        cls.san_antonio = make_region(
+            short_name="San Antonio",
+            long_name="San Antonio, Texas",
+            slug="san-antonio",
+            wikidata_item=san_antonio_item,
+        )
+        cls.austin = make_region(
+            short_name="Austin",
+            long_name="Austin, Texas",
+            slug="austin",
+            wikidata_item=austin_item,
+        )
+
+        cls.source = Source.objects.create(
+            name="Src",
+            slug="src",
+            url="https://example.com",
+            description="",
+            region=cls.richmond,
+        )
+        cls.collection = Collection.objects.create(
+            source=cls.source, name="Col", slug="col", url="https://example.com"
+        )
+        cls.texas_collection = Collection.objects.create(
+            source=cls.source,
+            name="Texas",
+            slug="texas",
+            url="https://example.com",
+            region=cls.san_antonio,
+        )
+        cls.unplaced_source = Source.objects.create(
+            name="Unplaced", slug="unplaced", url="https://example.com", description=""
+        )
+        cls.unplaced_collection = Collection.objects.create(
+            source=cls.unplaced_source,
+            name="Unplaced",
+            slug="unplaced",
+            url="https://example.com",
+        )
+
+        cls.staff = User.objects.create_user(username="osm_staff", is_staff=True)
+        cls.regular = User.objects.create_user(username="osm_regular")
+
+    def make_images(self, n, prefix="img", **kwargs):
+        return [self.img(f"{prefix}{i}", **kwargs) for i in range(n)]
+
+    def post(self, url, payload):
+        return self.client.post(url, payload, content_type="application/json")
+
+    def ids(self, images):
+        return [img.id for img in images]
+
+    def region_rows(self, collection=None):
+        """{region slug: total_images} for a collection."""
+        return {
+            row.region.slug: row.total_images
+            for row in CollectionRegionStats.objects.filter(
+                collection=collection or self.collection, total_images__gt=0
+            ).select_related("region")
+        }
+
+    # -- preview -----------------------------------------------------------
+
+    def test_preview_splits_image_level_from_inherited(self):
+        inherits_source = self.make_images(3, prefix="rva")
+        inherits_collection = self.make_images(
+            1, prefix="tx", collection=self.texas_collection
+        )
+        no_region = self.make_images(
+            1, prefix="none", collection=self.unplaced_collection
+        )
+        set_san_antonio = self.make_images(2, prefix="sa", region=self.san_antonio)
+        set_austin = self.make_images(1, prefix="atx", region=self.austin)
+
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.PREVIEW_URL,
+            {
+                "image_ids": self.ids(
+                    inherits_source
+                    + inherits_collection
+                    + no_region
+                    + set_san_antonio
+                    + set_austin
+                )
+            },
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["total"], 8)
+        self.assertEqual(
+            [(g["region"]["wikidata_id"], g["count"]) for g in body["image_level"]],
+            [("Q975", 2), ("Q16559", 1)],
+        )
+        self.assertEqual(
+            body["image_level"][0]["region"]["long_name"], "San Antonio, Texas"
+        )
+        # The inherited San Antonio image comes from its collection, the
+        # Richmond ones from their source; neither is lumped in with images
+        # that set San Antonio themselves.
+        inherited = {
+            (g["region"] or {}).get("wikidata_id"): g["count"]
+            for g in body["inherited"]
+        }
+        self.assertEqual(inherited, {"Q43421": 3, "Q975": 1, None: 1})
+        self.assertEqual(body["inherited"][0]["region"]["wikidata_id"], "Q43421")
+
+    def test_preview_requires_staff(self):
+        images = self.make_images(1)
+        resp = self.post(self.PREVIEW_URL, {"image_ids": self.ids(images)})
+        self.assertEqual(resp.status_code, 401)
+        self.client.force_login(self.regular)
+        resp = self.post(self.PREVIEW_URL, {"image_ids": self.ids(images)})
+        self.assertEqual(resp.status_code, 403)
+
+    def test_preview_unknown_image_is_not_found(self):
+        images = self.make_images(1)
+        self.client.force_login(self.staff)
+        resp = self.post(self.PREVIEW_URL, {"image_ids": [images[0].id, 999999]})
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(resp.json()["success"])
+
+    # -- setting a region --------------------------------------------------
+
+    def test_staff_sets_region(self):
+        inheriting = self.make_images(3, prefix="rva")
+        elsewhere = self.make_images(1, prefix="atx", region=self.austin)
+        already = self.make_images(1, prefix="sa", region=self.san_antonio)
+        version = TileVersion.get_version()
+
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.SET_URL,
+            {"image_ids": self.ids(inheriting + elsewhere + already), "region": "Q975"},
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        # 5 selected, 1 already set to San Antonio -> only 4 written.
+        self.assertEqual(body["updated_count"], 4)
+        self.assertEqual(body["region"]["wikidata_id"], "Q975")
+        for img in inheriting + elsewhere + already:
+            img.refresh_from_db()
+            self.assertEqual(img.region, self.san_antonio)
+        self.assertEqual(TileVersion.get_version(), version + 1)
+
+    def test_setting_region_refreshes_region_stats(self):
+        images = self.make_images(3, prefix="rva")
+        self.assertEqual(self.region_rows(), {"richmond": 3})
+
+        self.client.force_login(self.staff)
+        self.post(self.SET_URL, {"image_ids": self.ids(images[:2]), "region": "Q975"})
+
+        self.assertEqual(self.region_rows(), {"richmond": 1, "san-antonio": 2})
+
+    def test_noop_change_leaves_tiles_alone(self):
+        images = self.make_images(2, region=self.san_antonio)
+        version = TileVersion.get_version()
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.SET_URL, {"image_ids": self.ids(images), "region": "Q975"}
+        )
+        self.assertEqual(resp.json()["updated_count"], 0)
+        self.assertEqual(TileVersion.get_version(), version)
+
+    # -- clearing ----------------------------------------------------------
+
+    def test_staff_clears_image_level_region(self):
+        pinned = self.make_images(2, prefix="sa", region=self.san_antonio)
+        inheriting = self.make_images(1, prefix="rva")
+        self.assertEqual(self.region_rows(), {"richmond": 1, "san-antonio": 2})
+
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.SET_URL, {"image_ids": self.ids(pinned + inheriting), "region": None}
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            resp.json(), {"success": True, "updated_count": 2, "region": None}
+        )
+        for img in pinned:
+            img.refresh_from_db()
+            self.assertIsNone(img.region)
+        self.assertEqual(self.region_rows(), {"richmond": 3})
+
+    # -- validation and permissions ----------------------------------------
+
+    def test_missing_region_key_is_bad_request(self):
+        images = self.make_images(1, region=self.san_antonio)
+        self.client.force_login(self.staff)
+        resp = self.post(self.SET_URL, {"image_ids": self.ids(images)})
+        self.assertEqual(resp.status_code, 400)
+        images[0].refresh_from_db()
+        self.assertEqual(images[0].region, self.san_antonio)
+
+    def test_unknown_or_malformed_region_is_bad_request(self):
+        images = self.make_images(1)
+        self.client.force_login(self.staff)
+        for region in ("Q1", 975, ["Q975"]):
+            with self.subTest(region=region):
+                resp = self.post(
+                    self.SET_URL, {"image_ids": self.ids(images), "region": region}
+                )
+                self.assertEqual(resp.status_code, 400)
+        images[0].refresh_from_db()
+        self.assertIsNone(images[0].region)
+
+    def test_unknown_image_writes_nothing(self):
+        images = self.make_images(2)
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.SET_URL, {"image_ids": [*self.ids(images), 999999], "region": "Q975"}
+        )
+        self.assertEqual(resp.status_code, 404)
+        for img in images:
+            img.refresh_from_db()
+            self.assertIsNone(img.region)
+
+    def test_too_many_images_is_bad_request(self):
+        self.client.force_login(self.staff)
+        with self.settings(BULK_MAX_IMAGE_IDS=2):
+            resp = self.post(self.SET_URL, {"image_ids": [1, 2, 3], "region": "Q975"})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_set_requires_staff(self):
+        images = self.make_images(1)
+        payload = {"image_ids": self.ids(images), "region": "Q975"}
+        self.assertEqual(self.post(self.SET_URL, payload).status_code, 401)
+        self.client.force_login(self.regular)
+        self.assertEqual(self.post(self.SET_URL, payload).status_code, 403)
+        images[0].refresh_from_db()
+        self.assertIsNone(images[0].region)
+
+    def test_get_is_not_allowed(self):
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get(self.SET_URL).status_code, 405)
+        self.assertEqual(self.client.get(self.PREVIEW_URL).status_code, 405)
 
 
 class UserGeoreferencesPageTests(TestCase):

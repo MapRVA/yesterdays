@@ -7,25 +7,33 @@ from django.contrib import messages
 from django.contrib.admin.views.decorators import staff_member_required
 from django.core.paginator import Paginator
 from django.db import connection, transaction
-from django.db.models import Avg, Case, When
-from django.http import JsonResponse
+from django.db.models import Avg, Case, Count, When
+from django.db.models.functions import Coalesce
+from django.http import Http404, JsonResponse
 from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.clickjacking import xframe_options_exempt
 from django.views.decorators.http import require_http_methods
 
+from regions.models import Region
+
 from ..embeddings import QUERY_VECTOR_SQL, VECTOR_SQL
 from ..models import (
+    CollectionContributorStats,
     CollectionRegionStats,
     CollectionStats,
     Comment,
     Image,
     ImageRating,
     ImageSkip,
+    TileVersion,
 )
 from ..policies import (
+    accessible_images_for,
     editable_images_for,
     georeferenceable_images_for,
     get_image_or_404,
+    get_images_or_404,
+    parse_image_ids,
 )
 from ..validation import (
     InvalidInput,
@@ -529,6 +537,177 @@ def bulk_mark_aerial(request):
 def bulk_mark_will_not_georef(request):
     """Mark multiple images as "will not georeference" at once (admin only)."""
     return _bulk_set_image_flag(request, "will_not_georef")
+
+
+def _parse_staff_bulk_request(request):
+    """Authorize a staff-only bulk request and resolve its selected images.
+
+    Returns ``(data, image_ids, None)`` on success, or ``(None, None,
+    response)`` with the JSON error to send back. Every ID must resolve, so
+    a request naming a missing image writes nothing.
+    """
+    if not request.user.is_authenticated:
+        error = ("Authentication required", 401)
+    elif not request.user.is_staff:
+        error = ("Admin permissions required", 403)
+    else:
+        try:
+            data = parse_json_body(request)
+            image_ids = parse_image_ids(data.get("image_ids"))
+            # .only("pk"): a bare existence check, which shouldn't haul
+            # each image's embedding out of the database.
+            get_images_or_404(accessible_images_for(request.user).only("pk"), image_ids)
+        except (InvalidInput, ValueError) as exc:
+            error = (str(exc), 400)
+        except Http404:
+            error = ("Some selected images could not be found", 404)
+        else:
+            return data, image_ids, None
+
+    message, status = error
+    return None, None, JsonResponse({"success": False, "error": message}, status=status)
+
+
+def _region_json(region):
+    if region is None:
+        return None
+    return {
+        "wikidata_id": region.wikidata_item.wikidata_id,
+        "short_name": region.short_name,
+        "long_name": region.long_name,
+    }
+
+
+@require_http_methods(["POST"])
+def bulk_region_preview(request):
+    """Summarize the regions the selected images are in (admin only).
+
+    Shown in the bulk "change region" modal before anything is written, so
+    staff can see what they are about to overwrite. Images are split by
+    where their region comes from: ``image_level`` groups images with a
+    region set on the image itself (which a bulk change replaces), and
+    ``inherited`` groups images whose region falls through to their
+    collection or source — ``region`` is null there when neither sets one.
+    Each list is ordered by descending count.
+    """
+    _, image_ids, error = _parse_staff_bulk_request(request)
+    if error:
+        return error
+
+    rows = list(
+        Image.objects.filter(pk__in=image_ids)
+        .annotate(
+            inherited_region_id=Coalesce(
+                "collection__region_id", "collection__source__region_id"
+            )
+        )
+        .values("region_id", "inherited_region_id")
+        .annotate(count=Count("pk"))
+    )
+
+    image_level, inherited = {}, {}
+    for row in rows:
+        if row["region_id"] is not None:
+            bucket, region_id = image_level, row["region_id"]
+        else:
+            bucket, region_id = inherited, row["inherited_region_id"]
+        bucket[region_id] = bucket.get(region_id, 0) + row["count"]
+
+    regions = Region.objects.select_related("wikidata_item").in_bulk(
+        [rid for rid in (*image_level, *inherited) if rid is not None]
+    )
+
+    def groups(bucket):
+        return [
+            {"region": _region_json(regions.get(region_id)), "count": count}
+            for region_id, count in sorted(
+                bucket.items(), key=lambda item: item[1], reverse=True
+            )
+        ]
+
+    return JsonResponse(
+        {
+            "success": True,
+            "total": len(image_ids),
+            "image_level": groups(image_level),
+            "inherited": groups(inherited),
+        }
+    )
+
+
+@require_http_methods(["POST"])
+def bulk_set_region(request):
+    """Set, or clear, the image-level region of many images (admin only).
+
+    The body carries ``region``: a region's Wikidata QID, or null to clear
+    the image-level region so the images fall back to their collection's or
+    source's. The key is required, so a client that forgets it can't wipe
+    regions by accident. ``updated_count`` counts only images whose
+    image-level region actually changed.
+
+    The queryset UPDATE skips the post_save signals, so the region-split
+    stats tables are refreshed here. The sitewide CollectionStats can't move
+    when only regions do, so it's left alone. Region-filtered map tiles are
+    computed live and cached at the CDN by tile version, so the version is
+    bumped too.
+    """
+    data, image_ids, error = _parse_staff_bulk_request(request)
+    if error:
+        return error
+
+    if "region" not in data:
+        return JsonResponse({"success": False, "error": "Missing region"}, status=400)
+    qid = data["region"]
+    if qid is None:
+        region = None
+    elif isinstance(qid, str):
+        region = (
+            Region.objects.select_related("wikidata_item")
+            .filter(wikidata_item__wikidata_id=qid)
+            .first()
+        )
+        if region is None:
+            return JsonResponse(
+                {"success": False, "error": "Unknown region"}, status=400
+            )
+    else:
+        return JsonResponse({"success": False, "error": "Invalid region"}, status=400)
+
+    selected = Image.objects.filter(pk__in=image_ids)
+    if region is None:
+        changing = selected.filter(region__isnull=False)
+    else:
+        # exclude() on a nullable FK keeps the NULL rows, so images that
+        # inherit their region are updated too.
+        changing = selected.exclude(region=region)
+    collection_ids = list(changing.values_list("collection_id", flat=True).distinct())
+    updated_count = changing.update(region=region)
+
+    if updated_count:
+        # The write has already committed. A failed refresh only leaves
+        # stale stats or tiles until the next event or the periodic
+        # reconcile, so log it rather than report the write as failed.
+        for refresh in (
+            lambda: CollectionRegionStats.refresh_for(collection_ids),
+            lambda: CollectionContributorStats.refresh_for(collection_ids),
+            TileVersion.bump,
+        ):
+            try:
+                refresh()
+            except Exception:
+                logger.warning(
+                    f"Bulk region change: post-write refresh failed for "
+                    f"collections {collection_ids}",
+                    exc_info=True,
+                )
+
+    return JsonResponse(
+        {
+            "success": True,
+            "updated_count": updated_count,
+            "region": _region_json(region),
+        }
+    )
 
 
 def get_random_image(request):

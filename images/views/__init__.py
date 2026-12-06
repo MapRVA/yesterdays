@@ -33,6 +33,8 @@ from .core import (
     add_comment,
     bulk_mark_aerial,
     bulk_mark_will_not_georef,
+    bulk_region_preview,
+    bulk_set_region,
     get_min_scale_for_zoom,
     get_random_image,
     image_stats,

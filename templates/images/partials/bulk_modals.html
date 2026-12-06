@@ -134,3 +134,114 @@
         </div>
     </div>
 </div>
+
+{% if user.is_staff %}
+<!-- Bulk Change Region Modal (staff) -->
+<div class="modal fade" id="bulkChangeRegionModal" tabindex="-1" aria-labelledby="bulkChangeRegionModalLabel" aria-hidden="true">
+    <div class="modal-dialog">
+        <div class="modal-content">
+            <div class="modal-header">
+                <h5 class="modal-title" id="bulkChangeRegionModalLabel">Change Region of Selected Images</h5>
+                <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+            </div>
+            <div class="modal-body">
+                <!-- Where the selection's regions come from today -->
+                <p class="small fw-semibold mb-2">
+                    Current regions of the <span x-text="selectedCount"></span> selected images
+                </p>
+                <div class="mb-3">
+                    <template x-if="!regionChange.preview && !regionChange.previewError">
+                        <div class="text-muted small">
+                            <span class="spinner-border spinner-border-sm me-2" role="status"></span>Checking the selected images...
+                        </div>
+                    </template>
+                    <template x-if="regionChange.previewError">
+                        <div class="alert alert-danger small py-2 mb-0" x-text="regionChange.previewError"></div>
+                    </template>
+                    <template x-if="regionChange.preview">
+                        <div class="border rounded p-2 small">
+                            <template x-if="regionChange.preview.image_level.length">
+                                <div class="mb-2">
+                                    <div class="text-muted">Set on the image itself</div>
+                                    <ul class="list-unstyled mb-0">
+                                        <template x-for="group in regionChange.preview.image_level" :key="group.region.wikidata_id">
+                                            <li class="d-flex justify-content-between">
+                                                <span x-text="group.region.long_name"></span>
+                                                <span class="text-muted" x-text="group.count"></span>
+                                            </li>
+                                        </template>
+                                    </ul>
+                                </div>
+                            </template>
+                            <template x-if="regionChange.preview.inherited.length">
+                                <div>
+                                    <div class="text-muted">Inherited from collection or source</div>
+                                    <ul class="list-unstyled mb-0">
+                                        <template x-for="group in regionChange.preview.inherited" :key="group.region ? group.region.wikidata_id : 'none'">
+                                            <li class="d-flex justify-content-between">
+                                                <span x-text="group.region ? group.region.long_name : 'No region'"
+                                                      :class="!group.region && 'fst-italic text-muted'"></span>
+                                                <span class="text-muted" x-text="group.count"></span>
+                                            </li>
+                                        </template>
+                                    </ul>
+                                </div>
+                            </template>
+                        </div>
+                    </template>
+                </div>
+
+                <!-- Set a region, or clear the image-level one -->
+                <div class="btn-group w-100 mb-3" role="group" aria-label="Region change mode">
+                    <input type="radio" class="btn-check" name="regionChangeMode" id="regionChangeModeSet" value="set" x-model="regionChange.mode">
+                    <label class="btn btn-outline-primary" for="regionChangeModeSet">
+                        <i class="fas fa-map-marker-alt me-1"></i>Set Region
+                    </label>
+                    <input type="radio" class="btn-check" name="regionChangeMode" id="regionChangeModeClear" value="clear" x-model="regionChange.mode">
+                    <label class="btn btn-outline-primary" for="regionChangeModeClear">
+                        <i class="fas fa-eraser me-1"></i>Clear Image Region
+                    </label>
+                </div>
+
+                <div x-show="regionChange.mode === 'set'">
+                    <label for="bulkRegionSearchInput" class="form-label">Region</label>
+                    <input type="search" id="bulkRegionSearchInput" class="form-control" placeholder="Search regions..." autocomplete="off"
+                           x-model="regionChange.query" @input.debounce.250ms="searchRegions()">
+                    <div class="list-group mt-2" style="max-height: 220px; overflow-y: auto;">
+                        <template x-for="region in regionChange.suggestions" :key="region.wikidata_id">
+                            <button type="button"
+                                    class="list-group-item list-group-item-action d-flex justify-content-between align-items-center"
+                                    :class="isChosenRegion(region) && 'active'"
+                                    :aria-pressed="isChosenRegion(region)"
+                                    @click="chooseRegion(region)">
+                                <span x-text="region.long_name"></span>
+                                <small class="text-uppercase" :class="!isChosenRegion(region) && 'text-muted'" x-text="region.wikidata_id"></small>
+                            </button>
+                        </template>
+                    </div>
+                    <div class="text-muted small fst-italic mt-2"
+                         x-show="regionChange.searched && regionChange.suggestions.length === 0">No regions match.</div>
+                </div>
+                <p class="small text-muted mb-0" x-show="regionChange.mode === 'clear'">
+                    Images fall back to their collection's, or source's, region.
+                </p>
+
+                <!-- What the change will overwrite or leave alone -->
+                <div class="alert alert-warning small py-2 mt-3 mb-0" x-show="regionOverwriteWarning()">
+                    <i class="fas fa-triangle-exclamation me-1"></i><span x-text="regionOverwriteWarning()"></span>
+                </div>
+                <template x-for="note in regionChangeNotes()" :key="note">
+                    <div class="alert alert-info small py-2 mt-3 mb-0" x-text="note"></div>
+                </template>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                <button type="button" class="btn btn-primary" :disabled="!canConfirmRegionChange()" @click="executeRegionChange()">
+                    <span class="spinner-border spinner-border-sm me-1" role="status" x-show="regionChange.saving"></span>
+                    <span x-text="regionConfirmLabel()"></span>
+                </button>
+            </div>
+        </div>
+    </div>
+</div>
+{% endif %}

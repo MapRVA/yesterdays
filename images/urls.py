@@ -132,6 +132,16 @@ urlpatterns = [
         name="bulk_mark_will_not_georef",
     ),
     path(
+        "api/v1/bulk/region/",
+        views.bulk_set_region,
+        name="bulk_set_region",
+    ),
+    path(
+        "api/v1/bulk/region/preview/",
+        views.bulk_region_preview,
+        name="bulk_region_preview",
+    ),
+    path(
         "<int:image_id>/queue-featured-image/",
         views.queue_featured_image,
         name="queue_featured_image",
