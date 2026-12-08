@@ -79,24 +79,6 @@
                                             <p class="card-text text-muted mb-2">{{ wikidata_facts.description }}</p>
                                         {% endif %}
 
-                                        <div class="mb-2">
-                                            <small class="text-muted d-block">Wikidata:</small>
-                                            <a href="{{ subject.wikidata_item.wikidata_url }}" target="_blank" class="text-decoration-none">
-                                                {{ subject.wikidata_item.wikidata_id }}
-                                                <i class="fas fa-external-link-alt ms-1 small"></i>
-                                            </a>
-                                        </div>
-
-                                        {% if subject.wikidata_item.wikipedia_url %}
-                                            <div class="mb-2">
-                                                <small class="text-muted d-block">Wikipedia:</small>
-                                                <a href="{{ subject.wikidata_item.wikipedia_url }}" target="_blank" class="text-decoration-none">
-                                                    View Wikipedia Article
-                                                    <i class="fas fa-external-link-alt ms-1 small"></i>
-                                                </a>
-                                            </div>
-                                        {% endif %}
-
                                         {% if wikidata_facts.inception %}
                                             <div class="mb-2">
                                                 <small class="text-muted d-block">Built:</small>
@@ -143,6 +125,33 @@
                                                 </ul>
                                             </div>
                                         {% endif %}
+                                        <div class="mb-2">
+                                            <small class="text-muted d-block">View elsewhere:</small>
+                                            <ul class="list-unstyled mb-0">
+                                                {% if wikidata_facts.cinema_treasures_url %}
+                                                    <li>
+                                                        <a href="{{ wikidata_facts.cinema_treasures_url }}" target="_blank" rel="noopener" class="text-decoration-none">
+                                                            Cinema Treasures
+                                                            <i class="fas fa-external-link-alt ms-1 small"></i>
+                                                        </a>
+                                                    </li>
+                                                {% endif %}
+                                                <li>
+                                                    <a href="{{ subject.wikidata_item.wikidata_url }}" target="_blank" rel="noopener" class="text-decoration-none">
+                                                        Wikidata
+                                                        <i class="fas fa-external-link-alt ms-1 small"></i>
+                                                    </a>
+                                                </li>
+                                                {% if subject.wikidata_item.wikipedia_url %}
+                                                    <li>
+                                                        <a href="{{ subject.wikidata_item.wikipedia_url }}" target="_blank" rel="noopener" class="text-decoration-none">
+                                                            Wikipedia
+                                                            <i class="fas fa-external-link-alt ms-1 small"></i>
+                                                        </a>
+                                                    </li>
+                                                {% endif %}
+                                            </ul>
+                                        </div>
                                     </div>
                                 </div>
                             </div>
