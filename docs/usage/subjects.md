@@ -22,6 +22,8 @@ The [subjects page](https://yesterdays.today/subjects/) provides two ways to exp
 
 As demonstrated by the links at the top of this page, categories are determined by Wikidata relationships such as [`P31 instance of`](https://www.wikidata.org/wiki/Property:P31) or [`P279 subclass of`](https://www.wikidata.org/wiki/Property:P279). This system of categories allows us to tag specific things like [Morgan Fountain](https://yesterdays.today/subjects/Q137179642-morgan-fountain/), and have those photos also show up on the page for [fountain](https://yesterdays.today/subjects/Q483453-fountain/). This works because [`Q137179642 Morgan Fountain`](https://www.wikidata.org/wiki/Q137179642) is an instance of [`Q483453 fountain`](https://www.wikidata.org/wiki/Q483453).
 
+Subjects of any kind (buildings, monuments, historic districts, etc.) are also categorized by their [`P149 architectural style`](https://www.wikidata.org/wiki/Property:P149), and by any broader styles above it. For example, a subject whose style is [Greek Revival](https://yesterdays.today/subjects/?category=Q1513688) also appears under [Neoclassical architecture](https://yesterdays.today/subjects/?category=Q54111).
+
 ## Tagging Subjects
 
 !!! info

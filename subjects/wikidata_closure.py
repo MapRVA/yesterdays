@@ -194,7 +194,12 @@ _BRANCH_NAV = (
     #     a pq:P361 on a heritage-designation claim; without labels here
     #     the category autocomplete's qualifier arm drops them.
     # (b) class ancestors via wdt:P31?/wdt:P279*.
-    # (c) the "Wikidata item of this property" (P1629) target of each
+    # (c) architectural styles (P149) and everything above them via
+    #     wdt:P279*. The walk isn't limited to styles because some connect
+    #     only through other items (Neoclassical architecture ->
+    #     Neoclassicism -> Classicism); subject_ancestors picks the styles
+    #     back out of the mirrored chain.
+    # (d) the "Wikidata item of this property" (P1629) target of each
     #     cultural-heritage authority-control property (P31 Q18618628) the
     #     seed uses - the register (e.g. National Register of Historic
     #     Places) whose label fetch_authority_ids displays. Scoped to
@@ -210,6 +215,8 @@ _BRANCH_NAV = (
       FILTER(STRSTARTS(STR(?entity), "http://www.wikidata.org/entity/Q"))
     }} UNION {{
       wd:{qid} wdt:P31?/wdt:P279* ?entity .
+    }} UNION {{
+      wd:{qid} wdt:P149/wdt:P279* ?entity .
     }} UNION {{
       wd:{qid} ?claim ?claim_value .
       ?authprop wikibase:directClaim ?claim .

@@ -54,6 +54,7 @@ from .models import (
 )
 from .similarity import build_subject_query_embedding
 from .sparql_safety import UnsafeSparqlInput, looks_like_pid, looks_like_qid
+from .subject_ancestors import update_subject_ancestors
 from .tasks import (
     PostpassResultTruncated,
     fetch_osm_features,
@@ -635,6 +636,7 @@ wd:Q100 rdfs:label "Test Hall"@en, "Salle d'essai"@fr ;
     wdt:P31 wd:Q200 ;
     wdt:P84 wd:Q300 ;
     wdt:P131 wd:Q700 ;
+    wdt:P149 wd:Q800 ;
     wdt:P1435 wd:Q400 ;
     wdt:P5473 "127-0345" ;
     p:P1435 wds:Q100-aaaa-bbbb .
@@ -676,6 +678,17 @@ wd:Q710 rdfs:label "Test State"@en, "État d'essai"@fr ;
     wdt:P571 "1788-01-01T00:00:00Z"^^xsd:dateTime .
 wd:Q720 rdfs:label "Test Country"@en .
 
+# Style chain: Q100 -P149-> Q800 -P279-> Q810 -P279-> Q820. Q810 isn't an
+# architectural style (Q32880) itself, but is the only route to Q820.
+wd:Q800 rdfs:label "Test Revival"@en ;
+    wdt:P31 wd:Q32880 ;
+    wdt:P279 wd:Q810 .
+wd:Q810 rdfs:label "Test Movement"@en ;
+    wdt:P279 wd:Q820 .
+wd:Q820 rdfs:label "Test Classicism"@en, "Classicisme d'essai"@fr ;
+    wdt:P31 wd:Q32880 ;
+    wdt:P571 "1750-01-01T00:00:00Z"^^xsd:dateTime .
+
 # A non-authority property descriptor - the generalized descriptor branch
 # must mirror it too.
 wd:P1435 wikibase:directClaim wdt:P1435 ;
@@ -715,8 +728,8 @@ class ClosureQueryTests(SimpleTestCase):
     def test_structure(self):
         query = closure_query("Q42")
         # 5 top-level branches (4 UNIONs) + 1 inner in the full-profile
-        # branch + 2 inner in the nav-profile branch.
-        self.assertEqual(query.count("UNION"), 7)
+        # branch + 3 inner in the nav-profile branch.
+        self.assertEqual(query.count("UNION"), 8)
         # The nav predicate whitelist exists exactly once (shared tail).
         self.assertEqual(query.count("skos:altLabel"), 1)
         # One language filter per emission tail: seed, full, nav, descriptors.
@@ -776,6 +789,22 @@ class ClosureQuerySemanticsTests(SimpleTestCase):
         self.assertNotIn(_label("Q200", "bâtiment", "fr"), result)
         self.assertIn(pyoxigraph.Triple(_wd("Q200"), _wdt("P279"), _wd("Q210")), result)
         self.assertIn(_label("Q210", "structure"), result)
+
+    def test_style_chain_gets_nav_profile(self):
+        result = self._closure()
+        for src, pid, dst in (
+            ("Q800", "P279", "Q810"),
+            ("Q810", "P279", "Q820"),
+            ("Q820", "P31", "Q32880"),
+        ):
+            self.assertIn(pyoxigraph.Triple(_wd(src), _wdt(pid), _wd(dst)), result)
+        self.assertIn(_label("Q820", "Test Classicism"), result)
+        self.assertNotIn(_label("Q820", "Classicisme d'essai", "fr"), result)
+        self.assertFalse(
+            any(
+                t.subject == _wd("Q820") and t.predicate == _wdt("P571") for t in result
+            )
+        )
 
     def test_qualifier_target_gets_labels_but_not_statements(self):
         result = self._closure()
@@ -864,8 +893,8 @@ class RegionClosureQueryTests(SimpleTestCase):
 
     def test_region_query_structure(self):
         query = closure_query("Q42", include_p131=True)
-        # One more top-level branch than the subject variant's 7 UNIONs.
-        self.assertEqual(query.count("UNION"), 8)
+        # One more top-level branch than the subject variant's 8 UNIONs.
+        self.assertEqual(query.count("UNION"), 9)
         # The nav predicate whitelist: shared tail plus the P131 tail.
         self.assertEqual(query.count("skos:altLabel"), 2)
         # One language filter per emission tail: seed, full, nav,
@@ -1540,6 +1569,53 @@ class CommitClosureAliasesTests(TestCase):
             ),
             ["The Hall"],
         )
+
+
+class SubjectAncestorUpdateTests(TestCase):
+    """The Memgraph -> Postgres category projection."""
+
+    @classmethod
+    def setUpTestData(cls):
+        seed, cls.building, _style = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q100", title="Test Hall"),
+                WikidataItem(wikidata_id="Q200", title="building"),
+                WikidataItem(wikidata_id="Q800", title="Test Revival"),
+            ]
+        )
+        cls.subject = Subject.objects.bulk_create(
+            [Subject(title="Test Hall", slug="test-hall", wikidata_item=seed)]
+        )[0]
+
+    def _update(self, *qids):
+        client = Mock()
+        client.read.return_value = [{"ancestor": qid} for qid in qids]
+        return update_subject_ancestors(self.subject, client), client
+
+    def _ancestor_qids(self):
+        return set(
+            self.subject.ancestors.values_list("ancestor__wikidata_id", flat=True)
+        )
+
+    def test_update_replaces_rows(self):
+        SubjectAncestor.objects.create(subject=self.subject, ancestor=self.building)
+        count, _ = self._update("Q800")
+        self.assertEqual(count, 1)
+        self.assertEqual(self._ancestor_qids(), {"Q800"})
+
+    def test_ancestors_without_wikidataitem_rows_dropped(self):
+        count, _ = self._update("Q800", "Q999")
+        self.assertEqual(count, 1)
+        self.assertEqual(self._ancestor_qids(), {"Q800"})
+
+    def test_query_includes_architectural_styles(self):
+        _, client = self._update()
+        (query,), params = client.read.call_args
+        self.assertEqual(params, {"qid": "Q100", "style_class": "Q32880"})
+        # The P149 value itself, then the broader styles above it.
+        self.assertIn("[:P1716|P361|P149]->(a:Entity)", query)
+        self.assertIn("-[:P149]->(:Entity)-[:P279 *BFS]->(a:Entity)", query)
+        self.assertIn("-[:P31]->(:Entity {id: $style_class})", query)
 
 
 class BrowseSubjectsTests(TestCase):
