@@ -286,9 +286,9 @@ def georeference_interface(request):
         "user_preferences": user_preferences,
         "region_fallback": region_fallback,
     }
-    if region_fallback:
-        # The image is from elsewhere, so the selected region's map view and
-        # address search would be no help in placing it.
+    if current_image:
+        # The map and address search follow the image, which needn't be in the
+        # selected region: direct links, albums and the fallback ignore it.
         context.update(region_map_context(current_image.effective_region))
 
     # Remove duplicate message - template already shows appropriate message when no image available
@@ -402,6 +402,8 @@ def aerial_georeference_interface(request, image_id):
         "image": image,
         "aerial_georeference": aerial_georeference,
         "user": request.user,
+        # Open the map on the image's region, not the selected one.
+        **region_map_context(image.effective_region),
     }
 
     return render(request, "images/from_above_georeference_interface.html", context)

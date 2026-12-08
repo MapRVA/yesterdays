@@ -10,9 +10,9 @@
 
     {% block opengraph %}{% endblock %}
     <script>
-        // Global map configuration: the selected navbar region's view. With
-        // no region these are null, and maps fit the whole world while the
-        // geocoder searches it.
+        // Global map configuration: the selected navbar region's view, or the
+        // image's region when georeferencing. With no region these are null,
+        // and maps fit the whole world while the geocoder searches it.
         window.REGION_MAP_CENTER = {% if region_map_center %}{{ region_map_center }}{% else %}null{% endif %};
         window.REGION_MAP_BOUNDS = {% if region_map_bounds %}{{ region_map_bounds }}{% else %}null{% endif %};
         window.REGION_MAP_ZOOM = {% if region_map_zoom %}{{ region_map_zoom }}{% else %}null{% endif %};

@@ -1066,12 +1066,36 @@ class GeoreferenceRegionQueueTests(TestCase):
         Image.objects.exclude(pk=self.outside_image.pk).update(will_not_georef=True)
         self.assertOutsideQueue({})
 
-    def test_fallback_map_and_search_use_the_images_region(self):
+    def test_map_and_search_use_the_images_region(self):
         self.outside_region.wikidata_coordinate_location = Point(-76.2, 36.9, srid=4326)
         self.outside_region.save()
-        response = self.client.get(self.url, {"source": self.outside_source.slug})
-        self.assertEqual(response.context["region_map_center"], [-76.2, 36.9])
-        self.assertEqual(response.context["current_region"], self.region)
+        aerial = Image.objects.create(
+            collection=self.outside_collection,
+            title="Outside aerial",
+            permalink="https://img.example.com/outside-aerial.jpg",
+            aerial=True,
+        )
+        self.client.force_login(self.owner)
+        cases = {
+            "fallback": (self.url, {"source": self.outside_source.slug}),
+            "direct link": (self.url, {"image": self.outside_image.id}),
+            "album": (self.url, {"album": self.album.id}),
+            "aerial": (
+                reverse("images:aerial_georeference_interface", args=[aerial.id]),
+                {},
+            ),
+        }
+        for name, (url, params) in cases.items():
+            with self.subTest(name):
+                response = self.client.get(url, params)
+                self.assertEqual(response.context["region_map_center"], [-76.2, 36.9])
+                self.assertEqual(response.context["current_region"], self.region)
+
+    def test_map_shows_the_world_for_an_image_without_a_region(self):
+        Source.objects.filter(pk=self.outside_source.pk).update(region=None)
+        response = self.client.get(self.url, {"image": self.outside_image.id})
+        self.assertIsNone(response.context["region_map_center"])
+        self.assertIsNone(response.context["region_search_bbox"])
 
     def test_no_fallback_notice_when_nothing_is_left_anywhere(self):
         Image.objects.update(will_not_georef=True)
