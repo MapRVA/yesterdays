@@ -1644,6 +1644,7 @@ class CollectionRegionStatsTests(StatsEventsMixin, TestCase):
             patch(
                 "images.signals.reconcile_collection_contributor_stats.delay"
             ) as reconcile_contributors,
+            patch("subjects.tasks.hydrate_wikidata_item.delay"),
             self.captureOnCommitCallbacks(execute=True),
         ):
             item = WikidataItem.objects.create(wikidata_id="Q49231", title="Norfolk")

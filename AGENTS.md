@@ -101,6 +101,8 @@ Tests are written with Django's built-in `TestCase` and live in each app's `test
 
 Narrow the run with a path (`pytest images`), a node ID (`pytest images/tests.py::SomeTestCase::test_thing`), or `-k <expr>`. Pass `--create-db` once after adding or changing migrations so the reused test database is rebuilt. `testpaths` restricts collection to the Django apps, so `services/clip/` tests aren't picked up; they run from that service's own environment.
 
+Tests never contact Wikidata: the root `conftest.py` replays its responses from a **vcrpy** cassette, `subjects/cassettes/wikidata.yaml`, and an unrecorded request raises an error. If a test needs a new response, run it once with `--record-wikidata` and commit the updated cassette; to refresh every response, delete the file and run the full suite with that flag. Where only a placeholder `WikidataItem` is needed, use `bulk_create`, which skips the fetch.
+
 ## Coding guidelines
 
 Please follow these coding guidelines for this project:

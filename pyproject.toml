@@ -42,6 +42,7 @@ dev = [
     "mapbox-vector-tile>=2.2.0",
     "pytest-django>=4.14.0",
     "pytest>=9.1.1",
+    "vcrpy>=9.4.2",
 ]
 docs = ["zensical~=0.1.5"]
 

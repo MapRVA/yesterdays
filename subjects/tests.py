@@ -14,7 +14,7 @@ from django.contrib.admin.sites import AdminSite
 from django.contrib.admin.utils import flatten_fieldsets
 from django.contrib.auth.models import User
 from django.contrib.gis.geos import Point, Polygon
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.test import (
     Client,
@@ -83,11 +83,11 @@ SQUARE = {
 
 def _subject(title, slug, qid):
     """A Subject with the WikidataItem its NOT NULL FK demands."""
-    return Subject.objects.create(
-        title=title,
-        slug=slug,
-        wikidata_item=WikidataItem.objects.create(wikidata_id=qid, title=title),
+    # bulk_create bypasses WikidataItem.save()'s live Wikidata fetch.
+    (item,) = WikidataItem.objects.bulk_create(
+        [WikidataItem(wikidata_id=qid, title=title)]
     )
+    return Subject.objects.create(title=title, slug=slug, wikidata_item=item)
 
 
 def _feature(osm_type, osm_id, geometry=None):
@@ -1309,6 +1309,42 @@ class PreferredWikidataLabelTests(SimpleTestCase):
 
     def test_does_not_fall_back_to_qid(self):
         self.assertEqual(_preferred_wikidata_label({}), "")
+
+
+class PopulateFromWikidataTests(SimpleTestCase):
+    """Parsing real entity JSON, replayed from the cassette (see conftest.py)."""
+
+    def test_reads_every_field(self):
+        item = WikidataItem(wikidata_id="Q139951157")
+
+        self.assertTrue(item.populate_from_wikidata())
+
+        self.assertEqual(item.title, "Richmond Female Institute")
+        self.assertEqual(
+            item.description, "former women's college in Virginia, United States"
+        )
+        self.assertEqual(item.architect, "Wikidata:Q7786998")
+        self.assertIn("Special:Redirect/file/Female_Institute", item.image_url)
+        self.assertEqual(item.inception, date(1853, 3, 2))
+        self.assertEqual(item.demolished, date(1894, 1, 30))
+        self.assertEqual(item.wikipedia_url, "")  # it has no English article
+
+    def test_links_the_english_wikipedia_article(self):
+        item = WikidataItem(wikidata_id="Q43421")
+
+        self.assertTrue(item.populate_from_wikidata())
+
+        self.assertEqual(
+            item.wikipedia_url, "https://en.wikipedia.org/wiki/Richmond%2C_Virginia"
+        )
+
+    def test_item_without_an_english_or_default_label_is_refused(self):
+        # Labelled only in Hungarian
+        self.assertFalse(WikidataItem(wikidata_id="Q999001").populate_from_wikidata())
+
+    def test_nonexistent_item_is_a_validation_error(self):
+        with self.assertRaisesMessage(ValidationError, "404"):
+            WikidataItem(wikidata_id="Q999999999").populate_from_wikidata()
 
 
 class WikidataItemDisplayLabelTests(TestCase):
