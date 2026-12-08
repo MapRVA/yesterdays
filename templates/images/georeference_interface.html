@@ -89,6 +89,12 @@
     </div>
     {% endif %}
 
+    {% if region_fallback %}
+        <div class="alert alert-info mb-4" role="status">
+            There are no more images to georeference in {{ current_region.long_name }} for your current selection. Showing an image from elsewhere.
+        </div>
+    {% endif %}
+
     {% if current_image %}
         <!-- Already Georeferenced Alert -->
         {% if current_image.georeferences.exists %}

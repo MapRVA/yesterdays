@@ -31,8 +31,14 @@ from subjects.tasks import _do_refresh_wikidata_item, get_next_stale_wikidata_it
 from yesterdays.views import HOME_SUBJECT_LABEL_LIMIT, get_top_rated_image
 
 from .admin import RegionAdminForm
-from .context_processors import REGION_COOKIE_NAME, REGION_MAP_ZOOM, current_region
+from .context_processors import (
+    REGION_COOKIE_MAX_AGE,
+    REGION_COOKIE_NAME,
+    REGION_MAP_ZOOM,
+    current_region,
+)
 from .forms import RegionForm
+from .middleware import SelectRegionMiddleware
 from .models import Region, RegionAncestor
 from .region_ancestors import update_region_ancestors
 from .views import _AUTOCOMPLETE_LIMIT
@@ -1351,6 +1357,88 @@ class HomeRegionBranchTests(TestCase):
         response = self.client.get(reverse("home"))
         self.assertContains(response, "Place historical images of Richmond on the map!")
         self.assertNotContains(response, "Sitewide tagline")
+
+
+class SelectRegionMiddlewareTests(TestCase):
+    """A ``?region=<QID>`` link selects that region, then drops the param."""
+
+    @classmethod
+    def setUpTestData(cls):
+        item = WikidataItem.objects.bulk_create(
+            [WikidataItem(wikidata_id="Q931", title="San Francisco")]
+        )[0]
+        cls.region = make_region(
+            short_name="San Francisco",
+            long_name="San Francisco, California",
+            slug="san-francisco",
+            wikidata_item=item,
+        )
+
+    def test_known_qid_sets_cookie_and_redirects_to_clean_url(self):
+        response = self.client.get(reverse("home"), {"region": "Q931"})
+        self.assertRedirects(response, reverse("home"), fetch_redirect_response=False)
+        cookie = response.cookies[REGION_COOKIE_NAME]
+        self.assertEqual(cookie.value, "Q931")
+        self.assertEqual(cookie["path"], "/")
+        self.assertEqual(cookie["max-age"], REGION_COOKIE_MAX_AGE)
+        self.assertEqual(cookie["samesite"], "Lax")
+        self.assertFalse(cookie["httponly"])
+
+    def test_followed_redirect_renders_the_selected_region(self):
+        self.client.cookies[REGION_COOKIE_NAME] = "Q1"
+        response = self.client.get(reverse("home"), {"region": "Q931"}, follow=True)
+        self.assertTemplateUsed(response, "home.html")
+        self.assertEqual(response.context["current_region"], self.region)
+
+    def test_other_query_params_survive_the_redirect(self):
+        response = self.client.get(reverse("home"), {"region": "Q931", "foo": "bar"})
+        self.assertRedirects(
+            response, f"{reverse('home')}?foo=bar", fetch_redirect_response=False
+        )
+
+    def test_unknown_or_malformed_values_redirect_without_cookie(self):
+        for value in ("Q404", "san-francisco", "Q12x", ""):
+            with self.subTest(value=value):
+                response = self.client.get(reverse("home"), {"region": value})
+                self.assertRedirects(
+                    response, reverse("home"), fetch_redirect_response=False
+                )
+                self.assertNotIn(REGION_COOKIE_NAME, response.cookies)
+
+    def test_without_param_the_page_renders_normally(self):
+        response = self.client.get(reverse("home"))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(REGION_COOKIE_NAME, response.cookies)
+
+    def test_post_is_not_intercepted(self):
+        response = self.client.post(f"{reverse('home')}?region=Q931")
+        self.assertNotIn(REGION_COOKIE_NAME, response.cookies)
+
+    def test_works_on_other_pages(self):
+        url = reverse("regions:region_index")
+        response = self.client.get(url, {"region": "Q931"})
+        self.assertRedirects(response, url, fetch_redirect_response=False)
+        self.assertEqual(response.cookies[REGION_COOKIE_NAME].value, "Q931")
+
+    def test_api_and_admin_are_exempt(self):
+        for url in ("/api/v2/", "/admin/login/"):
+            with self.subTest(url=url):
+                response = self.client.get(url, {"region": "Q931"})
+                # The admin login has a redirect of its own, to OSM.
+                self.assertNotEqual(response.get("Location"), url)
+                self.assertNotIn(REGION_COOKIE_NAME, response.cookies)
+
+    def test_redirect_path_is_escaped_and_stays_on_this_host(self):
+        middleware = SelectRegionMiddleware(None)
+        for path, expected in (
+            ("/user/who?#/", "/user/who%3F%23/"),
+            ("//example.com/", "/%2Fexample.com/"),
+        ):
+            with self.subTest(path=path):
+                request = RequestFactory().get("/", {"region": "Q931"})
+                request.path = request.path_info = path
+                response = middleware.process_view(request, None, (), {})
+                self.assertEqual(response["Location"], expected)
 
 
 class HomeFeaturedImageRegionTests(TestCase):

@@ -10,8 +10,7 @@ from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_http_methods
 
 from osm_auth.models import UserPreferences
-from regions.context_processors import get_current_region
-from regions.models import Region
+from regions.context_processors import get_current_region, region_map_context
 from subjects.models import Subject
 from subjects.sparql_safety import looks_like_qid
 
@@ -110,29 +109,6 @@ def georeference_interface(request):
 
     images = images.select_related("collection__source")
 
-    # The navbar region is a preference for the default random queue, not an
-    # additional restriction on links that deliberately target another queue
-    # or image. Difficulty is intentionally absent here: it narrows either the
-    # regional default queue or an explicit queue below. Links from regional
-    # browse pages explicitly opt into a region alongside their source/collection.
-    has_explicit_scope = any(
-        (
-            current_image is not None,
-            source_slug,
-            collection_slug,
-            album_id,
-            subject_qid,
-        )
-    )
-    region_qid = request.GET.get("region")
-    if region_qid:
-        region = get_object_or_404(Region, wikidata_item__wikidata_id=region_qid)
-        images = images.in_region(region)
-    elif not has_explicit_scope:
-        region = get_current_region(request)
-        if region is not None:
-            images = images.in_region(region)
-
     # Filter by album if specified
     album = None
     album_owner_display_name = None
@@ -207,10 +183,23 @@ def georeference_interface(request):
                 # Only unlabeled images
                 images = images.filter(difficulty__isnull=True)
 
+    # Stay in the navbar region while it has images left for this selection,
+    # then carry on with the rest. Albums are hand-picked, so they ignore it.
+    region = get_current_region(request) if album is None else None
+    region_exhausted = False
+    if region is not None:
+        regional_images = images.in_region(region)
+        if regional_images.exists():
+            images = regional_images
+        else:
+            region_exhausted = True
+
     # If no specific image or it wasn't found, select randomly from filtered set
+    region_fallback = False
     if not current_image:
         # Get a random image for georeferencing
         current_image = images.order_by("?").first()
+        region_fallback = region_exhausted and current_image is not None
 
     # Set source and collection from the current image if not already set
     if current_image:
@@ -295,7 +284,12 @@ def georeference_interface(request):
         "subject_hints": subject_hints,
         "subject_hints_json": json.dumps(subject_hints),
         "user_preferences": user_preferences,
+        "region_fallback": region_fallback,
     }
+    if region_fallback:
+        # The image is from elsewhere, so the selected region's map view and
+        # address search would be no help in placing it.
+        context.update(region_map_context(current_image.effective_region))
 
     # Remove duplicate message - template already shows appropriate message when no image available
 

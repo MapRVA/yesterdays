@@ -859,7 +859,8 @@ class FeaturedQueueNavbarAlertTests(TestCase):
 
 
 class GeoreferenceRegionQueueTests(TestCase):
-    """The navbar region scopes only the default contribution queue."""
+    """The navbar region scopes every contribution queue except albums,
+    until it has nothing left for the current selection."""
 
     @classmethod
     def setUpTestData(cls):
@@ -987,10 +988,17 @@ class GeoreferenceRegionQueueTests(TestCase):
     def setUp(self):
         self.client.cookies[REGION_COOKIE_NAME] = self.region.slug
 
-    def assertOutsideQueue(self, params):
+    FALLBACK = "There are no more images to georeference in Virginia"
+
+    def assertOutsideQueue(self, params, fallback=True):
         response = self.client.get(self.url, params)
         self.assertEqual(response.context["current_image"], self.outside_image)
         self.assertEqual(response.context["remaining_count"], 1)
+        self.assertEqual(response.context["region_fallback"], fallback)
+        if fallback:
+            self.assertContains(response, self.FALLBACK)
+        else:
+            self.assertNotContains(response, self.FALLBACK)
 
     def test_default_queue_uses_effective_region_and_descendants(self):
         response = self.client.get(self.url)
@@ -1010,11 +1018,12 @@ class GeoreferenceRegionQueueTests(TestCase):
     def test_explicit_image_overrides_region_preference(self):
         response = self.client.get(self.url, {"image": self.outside_image.id})
         self.assertEqual(response.context["current_image"], self.outside_image)
+        self.assertFalse(response.context["region_fallback"])
 
-    def test_explicit_source_overrides_region_preference(self):
+    def test_source_without_regional_images_falls_back(self):
         self.assertOutsideQueue({"source": self.outside_source.slug})
 
-    def test_explicit_collection_overrides_region_preference(self):
+    def test_collection_without_regional_images_falls_back(self):
         self.assertOutsideQueue(
             {
                 "source": self.outside_source.slug,
@@ -1023,10 +1032,53 @@ class GeoreferenceRegionQueueTests(TestCase):
         )
 
     def test_explicit_album_overrides_region_preference(self):
-        self.assertOutsideQueue({"album": self.album.id})
+        self.album.images.add(self.source_inherited)
+        response = self.client.get(self.url, {"album": self.album.id})
+        self.assertEqual(response.context["remaining_count"], 2)
+        self.assertFalse(response.context["region_fallback"])
 
-    def test_explicit_subject_overrides_region_preference(self):
+    def test_subject_without_regional_images_falls_back(self):
         self.assertOutsideQueue({"subject": "Q100000"})
+
+    def test_source_and_subject_queues_stay_in_the_region(self):
+        regional = Image.objects.create(
+            collection=self.outside_collection,
+            title="Regional",
+            permalink="https://img.example.com/regional.jpg",
+            region=self.child_region,
+        )
+        SubjectMapping.objects.create(image=regional, subject=self.subject)
+        for params in ({"source": self.outside_source.slug}, {"subject": "Q100000"}):
+            with self.subTest(params=params):
+                response = self.client.get(self.url, params)
+                self.assertEqual(response.context["current_image"], regional)
+                self.assertEqual(response.context["remaining_count"], 1)
+                self.assertFalse(response.context["region_fallback"])
+
+        # Once the region's share is done, the rest of the source follows.
+        Georeference.objects.create(
+            image=regional, point=Point(-77.43, 37.54), confidence="high"
+        )
+        self.assertOutsideQueue({"source": self.outside_source.slug})
+        self.assertOutsideQueue({"subject": "Q100000"})
+
+    def test_default_queue_falls_back_when_the_region_is_done(self):
+        Image.objects.exclude(pk=self.outside_image.pk).update(will_not_georef=True)
+        self.assertOutsideQueue({})
+
+    def test_fallback_map_and_search_use_the_images_region(self):
+        self.outside_region.wikidata_coordinate_location = Point(-76.2, 36.9, srid=4326)
+        self.outside_region.save()
+        response = self.client.get(self.url, {"source": self.outside_source.slug})
+        self.assertEqual(response.context["region_map_center"], [-76.2, 36.9])
+        self.assertEqual(response.context["current_region"], self.region)
+
+    def test_no_fallback_notice_when_nothing_is_left_anywhere(self):
+        Image.objects.update(will_not_georef=True)
+        response = self.client.get(self.url)
+        self.assertIsNone(response.context["current_image"])
+        self.assertContains(response, "Great Work!")
+        self.assertNotContains(response, self.FALLBACK)
 
     def test_subject_queue_does_not_accept_slugs(self):
         response = self.client.get(self.url, {"subject": self.subject.slug})
@@ -1040,6 +1092,33 @@ class GeoreferenceRegionQueueTests(TestCase):
         self.assertContains(response, "window.SEARCH_BBOX = null;")
         self.assertNotContains(response, "defaultMap")
         self.assertNotContains(response, "window.DEFAULT_")
+
+    def test_image_detail_links_region_to_its_homepage(self):
+        home = reverse("home")
+        cases = [
+            (self.image_override, "Q43421", None),
+            (self.collection_override, "Q1370", "(inherited from collection)"),
+            (self.outside_image, "Q49231", "(inherited from source)"),
+        ]
+        for image, qid, note in cases:
+            with self.subTest(image=image.title):
+                response = self.client.get(
+                    reverse("images:image_detail", args=[image.id])
+                )
+                self.assertContains(response, f'href="{home}?region={qid}"')
+                if note:
+                    self.assertContains(response, note)
+                else:
+                    self.assertNotContains(response, "(inherited from")
+
+    def test_region_param_selects_the_region_for_the_queue(self):
+        response = self.client.get(
+            self.url, {"region": "Q49231", "difficulty": "easy"}, follow=True
+        )
+        self.assertRedirects(response, f"{self.url}?difficulty=easy")
+        self.assertEqual(response.context["current_region"], self.outside_region)
+        self.assertEqual(response.context["current_image"], self.outside_image)
+        self.assertFalse(response.context["region_fallback"])
 
     def test_image_detail_has_no_site_default_map_config(self):
         response = self.client.get(
@@ -1682,7 +1761,7 @@ class SourceDetailRegionOrderingTests(StatsEventsMixin, TestCase):
             response.context["top_rated_image"].pk,
             Image.objects.in_region(self.region).values_list("pk", flat=True),
         )
-        self.assertContains(response, "&region=Q43421")
+        self.assertNotContains(response, "&region=")
         self.assertNotContains(response, "Showing 2 of 2 collections")
 
     def test_source_falls_back_when_no_public_collection_matches(self):
@@ -1810,7 +1889,7 @@ class CollectionDetailRegionFilterTests(TestCase):
         self.assertEqual(response.context["pending_images"], 2)
         self.assertIn(response.context["top_rated_image"].pk, expected)
         self.assertFalse(response.context["region_fallback"])
-        self.assertContains(response, "&amp;region=Q1370")
+        self.assertNotIn("region=", response.context["georeference_url"])
         self.assertContains(response, "Showing 2 of 3 images in Virginia")
 
     def test_city_does_not_include_images_assigned_to_its_ancestor(self):
@@ -2016,19 +2095,17 @@ class CollectionDetailRegionFilterTests(TestCase):
         params = {
             "source": self.source.slug,
             "collection": self.collection.slug,
-            "region": "Q1370",
             "difficulty": "easy",
         }
+        self.client.cookies[REGION_COOKIE_NAME] = "Q1370"
         response = self.client.get(url, params)
         self.assertEqual(response.context["current_image"], self.city_image)
         self.assertEqual(response.context["remaining_count"], 1)
-        response = self.client.get(url, {**params, "region": "Q61"})
-        self.assertIsNone(response.context["current_image"])
-        self.assertEqual(response.context["remaining_count"], 0)
-        self.assertEqual(
-            self.client.get(url, {**params, "region": "deleted-region"}).status_code,
-            404,
-        )
+        self.assertFalse(response.context["region_fallback"])
+        self.client.cookies[REGION_COOKIE_NAME] = "Q61"
+        response = self.client.get(url, params)
+        self.assertEqual(response.context["current_image"], self.city_image)
+        self.assertTrue(response.context["region_fallback"])
         response = self.client.get(url, {**params, "image": self.other_image.pk})
         self.assertEqual(response.context["current_image"], self.other_image)
 
@@ -2192,7 +2269,7 @@ class SourceBrowseRegionFilteringTests(StatsEventsMixin, TestCase):
             response.context["top_rated_image"].pk,
             Image.objects.in_region(self.city).values_list("pk", flat=True),
         )
-        self.assertContains(response, "&region=Q43421")
+        self.assertNotContains(response, "&region=")
         detail = self.client.get(self.city_collection.source.get_absolute_url())
         self.assertEqual(detail.context["total_images"], 3)
         self.assertContains(detail, "urlParams.append('region', 'Q43421')")

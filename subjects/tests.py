@@ -1895,7 +1895,7 @@ class BrowseSubjectsRegionTests(TestCase):
         self.assertEqual(response.context["total_subject_images"], 3)
         self.assertEqual(response.context["browse_region"], self.virginia)
         self.assertFalse(response.context["region_fallback"])
-        self.assertIn("region=Q2001", response.context["georeference_url"])
+        self.assertNotIn("region=", response.context["georeference_url"])
         self.assertIn("subject=Q2011", response.context["georeference_url"])
         self.assertContains(response, "Showing 2 of 3 images in Virginia.")
 

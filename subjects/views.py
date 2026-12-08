@@ -1196,8 +1196,6 @@ def subject_detail(request, qid):
     )
 
     georeference_params = {"subject": subject.wikidata_item.wikidata_id}
-    if region is not None:
-        georeference_params["region"] = region.wikidata_item.wikidata_id
     georeference_url = (
         reverse("images:georeference_interface") + "?" + urlencode(georeference_params)
     )

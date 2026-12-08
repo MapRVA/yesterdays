@@ -96,7 +96,7 @@
                         {% if source.pending_images > 0 %}
                             <div class="card-footer bg-body border-top-0">
                                 <div class="d-flex justify-content-end">
-                                    <a href="{% url 'images:georeference_interface' %}?source={{ source.slug }}{% if browse_region %}&region={{ browse_region.wikidata_item.wikidata_id|urlencode }}{% endif %}" class="btn btn-success btn-sm">
+                                    <a href="{% url 'images:georeference_interface' %}?source={{ source.slug }}" class="btn btn-success btn-sm">
                                         <i class="fas fa-map-marker-alt me-1"></i>Georeference
                                     </a>
                                 </div>

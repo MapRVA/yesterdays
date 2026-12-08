@@ -247,19 +247,20 @@
 
                             <dt class="col-sm-5">Region:</dt>
                             <dd class="col-sm-7">
-                                {% if image.region %}
-                                    {{ image.region.long_name }}
-                                {% elif image.collection.region %}
-                                    {{ image.collection.region.long_name }}
-                                    <br>
-                                    <span class="text-muted small">(inherited from collection)</span>
-                                {% elif image.collection.source.region %}
-                                    {{ image.collection.source.region.long_name }}
-                                    <br>
-                                    <span class="text-muted small">(inherited from source)</span>
+                                {% with region=image.effective_region %}
+                                {% if region %}
+                                    {# Selects the region and lands on its homepage (regions.middleware). #}
+                                    <a href="{% url 'home' %}?region={{ region.wikidata_item.wikidata_id|urlencode }}" class="text-decoration-none" title="Explore {{ region.short_name }}">
+                                        {{ region.long_name }}
+                                    </a>
+                                    {% if not image.region %}
+                                        <br>
+                                        <span class="text-muted small">(inherited from {% if image.collection.region %}collection{% else %}source{% endif %})</span>
+                                    {% endif %}
                                 {% else %}
                                     <span class="text-muted">None</span>
                                 {% endif %}
+                                {% endwith %}
                             </dd>
 
                             {% if image.description %}

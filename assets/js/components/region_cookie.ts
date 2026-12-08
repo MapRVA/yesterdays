@@ -5,6 +5,9 @@
 // — and a mismatch in path or max-age between them would strand a
 // selection.
 
+// Keep in sync with REGION_COOKIE_MAX_AGE in regions/context_processors.py;
+// the ?region=<QID> link handler (regions/middleware.py) writes the same
+// cookie server-side.
 const COOKIE_MAX_AGE_SECONDS = 60 * 60 * 24 * 365;
 
 /**

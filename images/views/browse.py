@@ -391,8 +391,6 @@ def collection_detail(request, source_slug, collection_slug):
         rendered_description = render_markdown_safe(collection.description)
 
     georeference_params = {"source": source.slug, "collection": collection.slug}
-    if region is not None:
-        georeference_params["region"] = region.wikidata_item.wikidata_id
     georeference_url = (
         reverse("images:georeference_interface") + "?" + urlencode(georeference_params)
     )
@@ -587,7 +585,11 @@ def image_detail(request, image_id):
     """Display detailed view of an image for georeferencing"""
     image = get_object_or_404(
         Image.objects.select_related(
-            "region", "collection__region", "collection__source__region", "license"
+            # The region's QID builds the "Region:" link to its homepage.
+            "region__wikidata_item",
+            "collection__region__wikidata_item",
+            "collection__source__region__wikidata_item",
+            "license",
         ).prefetch_related(
             "subject_mappings__subject__wikidata_item",
             # The template and its timeline walk every georeference, aerial
