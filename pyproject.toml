@@ -58,4 +58,4 @@ required-environments = [
 [tool.pytest.ini_options]
 DJANGO_SETTINGS_MODULE = "yesterdays.settings"
 python_files = "tests.py test_*.py *_tests.py"
-testpaths = ["api", "images", "maps", "subjects", "activity", "regions"]
+testpaths = ["api", "images", "maps", "subjects", "activity", "regions", "directories"]
