@@ -123,7 +123,7 @@ declare global {
     bootstrap: BootstrapNamespace;
 
     // Toast-style alert helper, defined in js/components/notifications.js and
-    // loaded sitewide by assets/index.js
+    // loaded sitewide by assets/index.js. The message is rendered as plain text.
     showAlert: (
       type: "success" | "danger" | "warning" | "info" | "primary" | "secondary",
       message: string,

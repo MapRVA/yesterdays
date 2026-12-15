@@ -51,8 +51,9 @@ export function escapeHtml(text: string): string {
   return div.innerHTML;
 }
 
-/** Escape ``record`` and <mark> the first literal occurrence of ``query``. */
-function highlight(query: string, record: string): string {
+/** Escape ``record`` and <mark> the first literal occurrence of ``query``.
+ * Fits autoComplete.js's ``searchEngine(query, record)`` signature. */
+export function highlight(query: string, record: string): string {
   const idx = query ? record.toLowerCase().indexOf(query.toLowerCase()) : -1;
   if (idx === -1) return escapeHtml(record);
   return (
