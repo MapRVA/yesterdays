@@ -130,6 +130,9 @@ declare global {
       duration?: number,
     ) => void;
 
+    // CSRF token for POSTs from page scripts, defined in assets/index.js
+    getCsrfToken: () => string;
+
     // PMTiles protocol registration, shared with still-JS page bundles
     pmtilesProtocolSetup: boolean;
     setupPMTilesProtocol: () => boolean;

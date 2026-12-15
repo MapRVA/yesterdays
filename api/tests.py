@@ -16,6 +16,7 @@ from activity.models import (
     UserMilestone,
 )
 from api.models import ApplicationConsent
+from images import importing
 from images.models import (
     AerialGeoreference,
     Collection,
@@ -25,8 +26,12 @@ from images.models import (
     Image,
     ImportSlot,
     License,
+    PreCollection,
+    PreImage,
+    RejectedPreImage,
     Source,
     SubjectMapping,
+    SubjectMappingActivity,
 )
 from subjects.models import OsmElement, Subject, WikidataItem
 
@@ -1720,3 +1725,398 @@ class TestInViewSearchEndpoint(ApiFixturesMixin, TestCase):
 
     def test_invalid_filter_value(self):
         self._search(expect=400, source="lva")
+
+
+# ---------------------------------------------------------------------------
+# Staged imports (pre-collections)
+# ---------------------------------------------------------------------------
+
+
+class StagedImportApiTests(ApiFixturesMixin, TestCase):
+    def setUp(self):
+        self.importer = User.objects.create_user(
+            username="osm_510", password="test", is_staff=True
+        )
+        self.client.force_login(self.importer)
+        self.pc = PreCollection.objects.create(
+            target_collection=self.collection, name="Queue", created_by=self.importer
+        )
+        self.base = f"/api/v2/pre-collections/{self.pc.pk}"
+
+    def r2_patch(self):
+        uploader_cls = patch("api.views.R2Uploader").start()
+        self.addCleanup(patch.stopall)
+        r2 = uploader_cls.return_value
+        r2.get_public_url.side_effect = lambda key: f"https://cdn.test/{key}"
+        r2.generate_presigned_put_url.side_effect = (
+            lambda key, content_type, expiration: f"https://r2.test/{key}?sig"
+        )
+        r2.head_object.return_value = {"ContentLength": 1024}
+        r2.copy_object.side_effect = lambda src, dest: f"https://cdn.test/{dest}"
+        return r2
+
+    def tasks_patch(self):
+        mocks = {
+            name: patch(f"images.tasks.{name}.delay").start()
+            for name in (
+                "delete_r2_keys",
+                "promote_staged_images",
+                "generate_pre_image_thumbnail",
+            )
+        }
+        mocks["process_image"] = patch("images.tasks.process_image.apply_async").start()
+        self.addCleanup(patch.stopall)
+        return mocks
+
+    def post(self, url, data):
+        with self.captureOnCommitCallbacks(execute=True):
+            return self.client.post(url, data, content_type="application/json")
+
+    def allocate(self, items):
+        return self.post(f"{self.base}/uploads/", {"items": items})
+
+    def metadata(self, uuid, **extra):
+        return {
+            "pre_image_uuid": uuid,
+            "title": f"Image {uuid[:8]}",
+            "original_date": "ca. 1950",
+            "edtf_date": "1950~",
+            **extra,
+        }
+
+    # -- pre-collection resource -------------------------------------------
+
+    def test_detail_includes_review_url(self):
+        resp = self.client.get(f"{self.base}/")
+        self.assertEqual(
+            resp.json()["review_url"],
+            f"http://testserver/precollections/#precollection-{self.pc.pk}",
+        )
+
+    def test_create_pre_collection(self):
+        resp = self.post(
+            "/api/v2/pre-collections/",
+            {"name": "New queue", "target_collection": self.collection_b.pk},
+        )
+        self.assertEqual(resp.status_code, 201)
+        pc = PreCollection.objects.get(pk=resp.json()["id"])
+        self.assertEqual(pc.created_by, self.importer)
+        self.assertEqual(pc.target_collection, self.collection_b)
+
+    def test_create_rejects_a_second_pre_collection(self):
+        resp = self.post(
+            "/api/v2/pre-collections/",
+            {"name": "Another queue", "target_collection": self.collection.pk},
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("already has a pre-collection", str(resp.json()))
+        self.assertEqual(
+            PreCollection.objects.filter(target_collection=self.collection).count(), 1
+        )
+
+    def test_requires_importer(self):
+        self.client.force_login(self.user_alice)
+        self.assertEqual(self.client.get("/api/v2/pre-collections/").status_code, 403)
+        self.client.logout()
+        self.assertIn(
+            self.client.get("/api/v2/pre-collections/").status_code, (401, 403)
+        )
+
+    def test_list_reports_counts(self):
+        self.r2_patch()
+        self.tasks_patch()
+        self.allocate([{}, {}])
+        uuid = str(PreImage.objects.order_by("id").first().uuid)
+        self.post(f"{self.base}/commit/", {"items": [self.metadata(uuid)]})
+        resp = self.client.get(
+            "/api/v2/pre-collections/", {"target_collection": self.collection.pk}
+        )
+        counts = resp.json()["results"][0]["counts"]
+        self.assertEqual(counts["uploading"], 1)
+        self.assertEqual(counts["awaiting_review"], 1)
+
+    # -- allocate ------------------------------------------------------------
+
+    def test_allocation_follows_request_order(self):
+        r2 = self.r2_patch()
+        resp = self.allocate(
+            [{"content_type": "image/tiff"}, {}, {"content_type": "image/png"}]
+        )
+        self.assertEqual(resp.status_code, 201)
+        uuids = [item["pre_image_uuid"] for item in resp.json()["items"]]
+        rows = list(PreImage.objects.order_by("id"))
+        self.assertEqual([str(row.uuid) for row in rows], uuids)
+        self.assertEqual(
+            [row.r2_key for row in rows],
+            [f"pre/{uuids[0]}.tiff", f"pre/{uuids[1]}.jpg", f"pre/{uuids[2]}.png"],
+        )
+        self.assertTrue(all(row.status == PreImage.STATUS_UPLOADING for row in rows))
+        self.assertEqual(r2.generate_presigned_put_url.call_count, 3)
+        self.assertEqual(
+            resp.json()["items"][0]["upload_headers"], {"Content-Type": "image/tiff"}
+        )
+
+    def test_allocation_skips_previously_rejected_images(self):
+        self.r2_patch()
+        RejectedPreImage.objects.create(
+            target_collection=self.collection, ref="ABC-1", title="Rejected"
+        )
+        resp = self.allocate([{"reference_id": "ABC-1"}, {"reference_id": "ABC-2"}])
+        items = resp.json()["items"]
+        self.assertEqual(items[0], {"skipped": "previously_rejected"})
+        self.assertIn("pre_image_uuid", items[1])
+        self.assertEqual(PreImage.objects.count(), 1)
+
+    def test_allocation_is_capped(self):
+        self.r2_patch()
+        resp = self.allocate([{}] * 101)
+        self.assertEqual(resp.status_code, 400)
+        self.assertFalse(PreImage.objects.exists())
+
+    # -- commit --------------------------------------------------------------
+
+    def test_commit_in_any_order_keeps_allocation_order(self):
+        r2 = self.r2_patch()
+        tasks = self.tasks_patch()
+        uuids = [i["pre_image_uuid"] for i in self.allocate([{}, {}]).json()["items"]]
+        resp = self.post(
+            f"{self.base}/commit/",
+            {"items": [self.metadata(uuids[1]), self.metadata(uuids[0])]},
+        )
+        self.assertEqual(
+            [r["status"] for r in resp.json()["results"]], ["ready", "ready"]
+        )
+        rows = list(PreImage.objects.order_by("id"))
+        self.assertEqual([str(row.uuid) for row in rows], uuids)
+        self.assertTrue(all(row.status == PreImage.STATUS_READY for row in rows))
+        self.assertEqual(rows[0].edtf_date, "1950~")
+        r2.copy_object.assert_not_called()
+        self.assertEqual(tasks["generate_pre_image_thumbnail"].call_count, 2)
+
+    def test_commit_before_upload_reports_not_uploaded(self):
+        r2 = self.r2_patch()
+        self.tasks_patch()
+        uuid = self.allocate([{}]).json()["items"][0]["pre_image_uuid"]
+        r2.head_object.return_value = None
+        resp = self.post(f"{self.base}/commit/", {"items": [self.metadata(uuid)]})
+        self.assertEqual(resp.json()["results"][0]["status"], "not_uploaded")
+        self.assertEqual(PreImage.objects.get().status, PreImage.STATUS_UPLOADING)
+
+    def test_invalid_item_fails_alone(self):
+        self.r2_patch()
+        self.tasks_patch()
+        uuids = [i["pre_image_uuid"] for i in self.allocate([{}, {}]).json()["items"]]
+        bad = self.metadata(uuids[0], edtf_date="not a date")
+        resp = self.post(
+            f"{self.base}/commit/", {"items": [bad, self.metadata(uuids[1])]}
+        )
+        results = resp.json()["results"]
+        self.assertEqual(results[0]["status"], "invalid")
+        self.assertIn("edtf_date", results[0]["errors"])
+        self.assertEqual(results[1]["status"], "ready")
+
+    def test_commit_of_previously_rejected_image_deletes_the_slot(self):
+        self.r2_patch()
+        tasks = self.tasks_patch()
+        uuid = self.allocate([{}]).json()["items"][0]["pre_image_uuid"]
+        RejectedPreImage.objects.create(
+            target_collection=self.collection,
+            original_url="https://archive.example/1",
+        )
+        resp = self.post(
+            f"{self.base}/commit/",
+            {"items": [self.metadata(uuid, source_url="https://archive.example/1")]},
+        )
+        self.assertEqual(resp.json()["results"][0]["status"], "previously_rejected")
+        self.assertFalse(PreImage.objects.exists())
+        tasks["delete_r2_keys"].assert_called_once()
+
+    def test_cannot_commit_or_cancel_another_users_slot(self):
+        self.r2_patch()
+        self.tasks_patch()
+        uuid = self.allocate([{}]).json()["items"][0]["pre_image_uuid"]
+        other = User.objects.create_user(username="osm_511", is_staff=True)
+        self.client.force_login(other)
+        resp = self.post(f"{self.base}/commit/", {"items": [self.metadata(uuid)]})
+        self.assertEqual(resp.json()["results"][0]["status"], "not_found")
+        resp = self.post(f"{self.base}/cancel/", {"pre_image_uuids": [uuid]})
+        self.assertEqual(resp.json()["deleted"], 0)
+        self.assertEqual(PreImage.objects.count(), 1)
+
+    def test_recommit_is_a_no_op(self):
+        self.r2_patch()
+        self.tasks_patch()
+        uuid = self.allocate([{}]).json()["items"][0]["pre_image_uuid"]
+        self.post(f"{self.base}/commit/", {"items": [self.metadata(uuid)]})
+        resp = self.post(
+            f"{self.base}/commit/", {"items": [self.metadata(uuid, title="Changed")]}
+        )
+        self.assertEqual(resp.json()["results"][0]["status"], "already_committed")
+        self.assertNotEqual(PreImage.objects.get().title, "Changed")
+
+    # -- cancel --------------------------------------------------------------
+
+    # -- open slots: list and renew ------------------------------------------
+
+    def test_list_open_slots_returns_only_mine_in_order(self):
+        self.r2_patch()
+        self.allocate([{}, {}, {}])
+        rows = list(PreImage.objects.order_by("id"))
+        PreImage.objects.filter(pk=rows[1].pk).update(status=PreImage.STATUS_READY)
+        other = User.objects.create_user(username="osm_511", is_staff=True)
+        PreImage.objects.create(
+            pre_collection=self.pc, created_by=other, r2_key="pre/x.jpg"
+        )
+        resp = self.client.get(f"{self.base}/uploads/")
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            [item["pre_image_uuid"] for item in resp.json()["items"]],
+            [str(rows[0].uuid), str(rows[2].uuid)],
+        )
+
+    def test_renew_reissues_urls_and_extends_expiry(self):
+        self.r2_patch()
+        self.allocate([{}, {}])
+        open_row, ready_row = PreImage.objects.order_by("id")
+        PreImage.objects.filter(pk=ready_row.pk).update(status=PreImage.STATUS_READY)
+        soon = timezone.now() + timedelta(minutes=5)
+        PreImage.objects.update(upload_expires_at=soon)
+        missing = "00000000-0000-0000-0000-000000000000"
+
+        resp = self.post(
+            f"{self.base}/uploads/renew/",
+            {
+                "pre_image_uuids": [
+                    str(ready_row.uuid),
+                    str(open_row.uuid),
+                    missing,
+                ]
+            },
+        )
+        self.assertEqual(resp.status_code, 200)
+        items = resp.json()["items"]
+        self.assertEqual(
+            items[0],
+            {"pre_image_uuid": str(ready_row.uuid), "status": "already_committed"},
+        )
+        self.assertEqual(items[1]["pre_image_uuid"], str(open_row.uuid))
+        self.assertEqual(
+            items[1]["upload_url"], f"https://r2.test/{open_row.r2_key}?sig"
+        )
+        self.assertEqual(items[2], {"pre_image_uuid": missing, "status": "not_found"})
+        open_row.refresh_from_db()
+        ready_row.refresh_from_db()
+        self.assertGreater(
+            open_row.upload_expires_at, timezone.now() + timedelta(hours=23)
+        )
+        self.assertEqual(ready_row.upload_expires_at, soon)
+
+    def test_renew_ignores_another_users_slot(self):
+        self.r2_patch()
+        other = User.objects.create_user(username="osm_512", is_staff=True)
+        row = PreImage.objects.create(
+            pre_collection=self.pc, created_by=other, r2_key="pre/x.jpg"
+        )
+        resp = self.post(
+            f"{self.base}/uploads/renew/", {"pre_image_uuids": [str(row.uuid)]}
+        )
+        self.assertEqual(resp.json()["items"][0]["status"], "not_found")
+
+    def test_cancel_deletes_only_uncommitted_slots(self):
+        self.r2_patch()
+        tasks = self.tasks_patch()
+        uuids = [i["pre_image_uuid"] for i in self.allocate([{}, {}]).json()["items"]]
+        self.post(f"{self.base}/commit/", {"items": [self.metadata(uuids[0])]})
+        resp = self.post(f"{self.base}/cancel/", {"pre_image_uuids": uuids})
+        self.assertEqual(resp.json()["deleted"], 1)
+        self.assertEqual(str(PreImage.objects.get().uuid), uuids[0])
+        tasks["promote_staged_images"].assert_called_once_with(self.collection.pk)
+
+    # -- subjects survive staging and promotion --------------------------------
+
+    def test_subjects_are_carried_onto_the_promoted_image(self):
+        r2 = self.r2_patch()
+        self.tasks_patch()
+        uuid = self.allocate([{}]).json()["items"][0]["pre_image_uuid"]
+        self.post(
+            f"{self.base}/commit/",
+            {"items": [self.metadata(uuid, subjects=["main-street"])]},
+        )
+        pre_image = PreImage.objects.get()
+        self.assertEqual(pre_image.subject_ids, [self.subject.pk])
+        PreImage.objects.filter(pk=pre_image.pk).update(keep=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            importing.promote_ready_images(
+                self.collection.pk, r2=r2, limit=10, time_budget=60
+            )
+        image = Image.objects.filter(collection=self.collection).latest("id")
+        self.assertEqual(image.title, pre_image.title)
+        self.assertTrue(
+            SubjectMapping.objects.filter(image=image, subject=self.subject).exists()
+        )
+        self.assertTrue(
+            SubjectMappingActivity.objects.filter(
+                image=image, subject=self.subject, user=self.importer
+            ).exists()
+        )
+
+    # -- direct imports into a collection that requires review ---------------
+
+    def test_direct_import_is_refused_when_collection_has_a_pre_collection(self):
+        self.r2_patch()
+        self.tasks_patch()
+        # No staged images at all: having a pre-collection is enough.
+        slot = ImportSlot.objects.create(
+            collection=self.collection,
+            created_by=self.importer,
+            s3_key="imports/abc.jpg",
+        )
+        resp = self.post(
+            "/api/v2/import/commit/",
+            {
+                "slot_id": str(slot.slot_id),
+                "title": "Direct",
+                "original_date": "1950",
+                "edtf_date": "1950",
+            },
+        )
+        self.assertEqual(resp.status_code, 409)
+        self.assertEqual(resp.json()["code"], "review_required")
+        self.assertEqual(resp.json()["pre_collection_id"], self.pc.pk)
+        self.assertFalse(Image.objects.filter(title="Direct").exists())
+
+    def test_upload_url_still_issues_slots_for_replacements(self):
+        self.r2_patch()
+        resp = self.client.get(
+            "/api/v2/import/upload-url/", {"collection": self.collection.pk}
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertIn("slot_id", resp.json())
+
+    def test_direct_import_still_works(self):
+        r2 = self.r2_patch()
+        tasks = self.tasks_patch()
+        slot = ImportSlot.objects.create(
+            collection=self.collection_b,
+            created_by=self.importer,
+            s3_key="imports/abc.jpg",
+        )
+        resp = self.post(
+            "/api/v2/import/commit/",
+            {
+                "slot_id": str(slot.slot_id),
+                "title": "Direct",
+                "original_date": "1950",
+                "edtf_date": "1950",
+                "subjects": ["main-street"],
+            },
+        )
+        self.assertEqual(resp.status_code, 201)
+        image = Image.objects.get(pk=resp.json()["image_id"])
+        self.assertEqual(
+            image.permalink, f"https://cdn.test/images/{image.id}/original.jpg"
+        )
+        self.assertFalse(ImportSlot.objects.filter(pk=slot.pk).exists())
+        self.assertEqual(tasks["process_image"].call_count, 1)
+        r2.delete_file.assert_called_once_with("imports/abc.jpg")
+        self.assertEqual(image.subject_mappings.get().subject, self.subject)

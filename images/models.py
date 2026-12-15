@@ -1013,58 +1013,38 @@ class DismissedDuplicatePair(models.Model):
 
 
 class PreCollection(models.Model):
-    """Collection within a source containing images that have yet to be reviewed for inclusion"""
+    """A review queue of staged images bound for a target Collection.
 
-    source = models.ForeignKey(
-        Source, on_delete=models.CASCADE, related_name="pre_collections"
+    Images are staged through the import API (see images.importing) and
+    reviewed by staff in batches. Kept images are promoted into the target
+    Collection strictly in PreImage id order, so the Collection's image ids
+    follow import order. A Collection has at most one PreCollection, which
+    keeps each import run contiguous and makes a queue's backlog its own.
+    """
+
+    target_collection = models.OneToOneField(
+        Collection, on_delete=models.CASCADE, related_name="pre_collection"
     )
     name = models.CharField(max_length=200)
-    slug = models.SlugField()
-    url = models.URLField()
     description = models.TextField(blank=True)
-    complete = models.BooleanField(
-        default=False,
-        help_text="Whether this collection has been reviewed and is complete",
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="pre_collections",
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
-        return f"{self.source.name} - {self.name} (Pre-review)"
-
-    def clean(self):
-        """Validate model fields"""
-        super().clean()
-
-        # Prevent marking collection as complete if any images have null keep values
-        if self.complete and self.pk:
-            images_with_null_keep = self.images.filter(keep__isnull=True)
-            if images_with_null_keep.exists():
-                raise ValidationError(
-                    {
-                        "complete": f"Cannot mark collection as complete. {images_with_null_keep.count()} images still need review (keep field is null)."
-                    }
-                )
-
-    def save(self, *args, **kwargs):
-        if not self.slug:
-            self.slug = slugify(self.name[:50])
-        super().save(*args, **kwargs)
+        return f"{self.name} → {self.target_collection.name}"
 
     def get_absolute_url(self):
-        return reverse(
-            "images:pre_collection_detail",
-            kwargs={"source_slug": self.source.slug, "collection_slug": self.slug},
-        )
-
-    @property
-    def is_public(self):
-        """Check if both collection and source are public"""
-        return self.public and self.source.public
+        return f"{reverse('images:precollection_list')}#precollection-{self.pk}"
 
     class Meta:
-        ordering = ["source__name", "name"]
-        unique_together = ["source", "name", "slug"]
+        ordering = ["-created_at"]
 
 
 class License(models.Model):
@@ -1588,23 +1568,57 @@ class Image(models.Model):
 
 
 class PreImage(models.Model):
-    """Individual image that has yet to be reviewed for inclusion in the site"""
+    """An image staged for review before it joins its target Collection.
 
-    DIFFICULTY_CHOICES = [
-        ("easy", "Easy"),
-        ("medium", "Medium"),
-        ("hard", "Hard"),
+    The row is created when its upload slot is allocated, before the file
+    exists, so its id fixes its place in the promotion queue regardless of
+    when the upload and metadata arrive. Discarded images are deleted (leaving
+    a RejectedPreImage tombstone); kept ones are deleted once promoted.
+    """
+
+    STATUS_UPLOADING = "uploading"
+    STATUS_READY = "ready"
+    STATUS_CHOICES = [
+        (STATUS_UPLOADING, "Uploading"),
+        (STATUS_READY, "Ready"),
     ]
 
-    collection = models.ForeignKey(
+    # Every staged file lives under this flat prefix, keyed by the row's uuid.
+    R2_PREFIX = "pre/"
+
+    pre_collection = models.ForeignKey(
         PreCollection, on_delete=models.CASCADE, related_name="images"
     )
-
-    title = models.CharField(max_length=500)
-    permalink = models.URLField(
-        help_text="Direct link to the image (CDN or processed URL)"
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    status = models.CharField(
+        max_length=20, choices=STATUS_CHOICES, default=STATUS_UPLOADING
     )
-    description = models.TextField(null=True)
+    upload_expires_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="An upload slot still uploading after this is deleted; "
+        "renewing the slot pushes it back",
+    )
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="pre_images",
+        help_text="Importer who allocated the upload slot",
+    )
+
+    # Staged file
+    content_type = models.CharField(max_length=100, default="image/jpeg")
+    r2_key = models.CharField(max_length=500)
+    permalink = models.URLField(help_text="Public URL of the staged original")
+    thumbnail = models.URLField(
+        null=True, blank=True, help_text="Public URL of the review thumbnail"
+    )
+
+    # Metadata, filled in at commit; mirrors the import API's commit fields
+    title = models.CharField(max_length=500, blank=True)
+    description = models.TextField(null=True, blank=True)
     license = models.ForeignKey(
         License,
         null=True,
@@ -1612,19 +1626,30 @@ class PreImage(models.Model):
         on_delete=models.SET_NULL,
         related_name="pre_images",
     )
-
+    original_url = models.URLField(
+        null=True, blank=True, help_text="Original URL from the source website"
+    )
     creator = models.CharField(
-        null=True, max_length=100, help_text="Creator(s) of the work"
+        null=True, blank=True, max_length=100, help_text="Creator(s) of the work"
     )
     ref = models.CharField(
-        null=True, max_length=100, help_text="Source-specific reference"
+        null=True, blank=True, max_length=100, help_text="Source-specific reference"
     )
-
     original_date = models.CharField(
-        null=True, max_length=50, help_text="Date information from source"
+        blank=True, max_length=50, help_text="Date information from source"
     )
     edtf_date = models.CharField(
-        null=True, max_length=50, help_text="Date parsed as EDTF"
+        blank=True, max_length=50, help_text="Date parsed as EDTF"
+    )
+    rotation = models.IntegerField(choices=Image.ROTATION_CHOICES, default=0)
+    mirror = models.CharField(
+        max_length=4, choices=Image.MIRROR_CHOICES, default="none"
+    )
+    subject_ids = ArrayField(
+        models.IntegerField(),
+        default=list,
+        blank=True,
+        help_text="Subjects to attach on promotion, in order",
     )
     source_point = gis_models.PointField(
         null=True,
@@ -1633,45 +1658,172 @@ class PreImage(models.Model):
         help_text="Location hint from source metadata (e.g., embedded coordinates from archive)",
     )
 
-    def clean(self):
-        """Validate model fields"""
-        super().clean()
+    # Review
+    batch = models.ForeignKey(
+        "ReviewBatch",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="images",
+    )
+    keep = models.BooleanField(
+        null=True,
+        default=None,
+        help_text="Null until reviewed; True once kept and queued for promotion",
+    )
+    decided_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="pre_image_decisions",
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    promotion_error = models.TextField(blank=True)
+    promotion_attempts = models.PositiveIntegerField(default=0)
 
-        # Validate EDTF date format if provided
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["id"]
+        indexes = [
+            models.Index(
+                fields=["pre_collection", "keep", "id"], name="preimage_queue_idx"
+            ),
+            models.Index(
+                fields=["status", "upload_expires_at"],
+                name="preimage_status_expires_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
         if self.edtf_date:
             try:
                 parse_edtf(self.edtf_date)
             except EDTFParseException as e:
                 raise ValidationError({"edtf_date": f"Invalid EDTF format: {str(e)}"})
 
-    # Review metadata
-    keep = models.BooleanField(
-        null=True,
-        default=None,
-        help_text="Whether to keep this image for the main collection",
-    )
-    imported = models.BooleanField(
-        default=False,
-        help_text="Whether this image has been imported",
-    )
-
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
     def __str__(self):
-        if self.title:
-            return f"{self.title} (Pre-review)"
-        return f"PreImage {self.id} from {self.collection.name}"
+        return self.title or f"PreImage {self.uuid}"
 
     def get_absolute_url(self):
-        # PreImages are for review only, link to admin interface
+        # Staged images have no public page; link to the admin change form.
         return f"/admin/images/preimage/{quote(self.pk)}/change/"
 
     @property
+    def thumbnail_key(self):
+        return f"{self.R2_PREFIX}{self.uuid}.thumb.webp"
+
+    @property
+    def r2_keys(self):
+        """Every R2 object this staged image may own."""
+        return [key for key in (self.r2_key, self.thumbnail_key) if key]
+
+    @property
     def date_display(self):
-        if self.original_date:
-            return str(self.original_date)
-        return "Unknown date"
+        return self.original_date or "Unknown date"
+
+
+class ReviewBatch(models.Model):
+    """A reviewer's reservation of a run of staged images.
+
+    The batch is active until it is submitted, released, or expires. Expiry is
+    lazy: an expired batch's undecided images simply become reservable again,
+    and a late submit succeeds only if nobody has taken them in the meantime.
+    """
+
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    pre_collection = models.ForeignKey(
+        PreCollection, on_delete=models.CASCADE, related_name="batches"
+    )
+    reviewer = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="review_batches"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    released_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name_plural = "review batches"
+
+    def __str__(self):
+        return f"Batch {self.uuid} ({self.reviewer})"
+
+    @classmethod
+    def active_q(cls, prefix="", now=None):
+        """Q matching active batches, optionally through a relation prefix."""
+        now = now or timezone.now()
+        return Q(
+            **{
+                f"{prefix}submitted_at__isnull": True,
+                f"{prefix}released_at__isnull": True,
+                f"{prefix}expires_at__gt": now,
+            }
+        )
+
+    @property
+    def is_open(self):
+        """Not yet submitted or released (it may still have expired)."""
+        return self.submitted_at is None and self.released_at is None
+
+    @property
+    def is_active(self):
+        return self.is_open and self.expires_at > timezone.now()
+
+
+class RejectedPreImage(models.Model):
+    """Tombstone for a discarded staged image.
+
+    Lets the import API skip re-staging an image a reviewer already rejected
+    for the same target Collection. Matched on ref or source URL, so an image
+    with neither can't be recognised.
+    """
+
+    target_collection = models.ForeignKey(
+        Collection, on_delete=models.CASCADE, related_name="rejected_pre_images"
+    )
+    ref = models.CharField(max_length=100, null=True, blank=True)
+    original_url = models.URLField(null=True, blank=True)
+    title = models.CharField(max_length=500, blank=True)
+    rejected_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="rejected_pre_images",
+    )
+    rejected_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-rejected_at"]
+        indexes = [
+            models.Index(
+                fields=["target_collection", "ref"], name="rejectedpreimage_ref_idx"
+            ),
+            models.Index(
+                fields=["target_collection", "original_url"],
+                name="rejectedpreimage_url_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Rejected {self.ref or self.original_url or self.title}"
+
+    @classmethod
+    def matches(cls, collection_id, ref=None, original_url=None):
+        """Whether a ref or source URL was already rejected for a Collection."""
+        q = Q()
+        if ref:
+            q |= Q(ref=ref)
+        if original_url:
+            q |= Q(original_url=original_url)
+        if not q:
+            return False
+        return cls.objects.filter(q, target_collection_id=collection_id).exists()
 
 
 class ImportSlot(models.Model):

@@ -1,0 +1,107 @@
+/* Staff batch review of staged images
+   (templates/images/precollection_batch_review.html) */
+
+[x-cloak] {
+  display: none !important;
+}
+
+.precollection-review .review-toolbar {
+  /* Keep the counts and Submit in view while scrolling the grid */
+  top: 0;
+  z-index: 10;
+}
+
+.precollection-review .review-card {
+  cursor: default;
+  border-width: 2px;
+  transition: border-color 0.1s ease;
+}
+
+.precollection-review .review-card.review-focus {
+  outline: 3px solid var(--bs-primary);
+  outline-offset: 2px;
+}
+
+.precollection-review .review-card.review-keep {
+  border-color: var(--bs-success);
+}
+
+.precollection-review .review-card.review-discard {
+  border-color: var(--bs-danger);
+}
+
+.precollection-review .review-card.review-discard img {
+  opacity: 0.35;
+  filter: grayscale(1);
+}
+
+.precollection-review .review-thumb {
+  display: block;
+  width: 100%;
+  height: 180px;
+  cursor: zoom-in;
+}
+
+.precollection-review .review-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+
+.precollection-review .review-lightbox {
+  position: fixed;
+  inset: 0;
+  z-index: 1060;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1.5rem;
+  background: rgba(0, 0, 0, 0.75);
+}
+
+.precollection-review .review-lightbox-inner {
+  display: flex;
+  max-width: 100%;
+  max-height: 100%;
+  overflow: hidden;
+}
+
+.precollection-review .review-lightbox-image {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 0;
+  background: #111;
+}
+
+.precollection-review .review-lightbox-image img {
+  max-width: 100%;
+  max-height: calc(100vh - 3rem);
+  object-fit: contain;
+}
+
+.precollection-review .review-lightbox-meta {
+  width: 22rem;
+  flex-shrink: 0;
+  overflow-y: auto;
+}
+
+.precollection-review .review-description {
+  white-space: pre-line;
+  max-height: 12rem;
+  overflow-y: auto;
+}
+
+@media (max-width: 767.98px) {
+  .precollection-review .review-lightbox-inner {
+    flex-direction: column;
+  }
+
+  .precollection-review .review-lightbox-meta {
+    width: auto;
+  }
+
+  .precollection-review .review-lightbox-image img {
+    max-height: 55vh;
+  }
+}

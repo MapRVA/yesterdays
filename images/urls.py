@@ -70,6 +70,28 @@ urlpatterns = [
         views.restore_duplicate_pair,
         name="restore_duplicate_pair",
     ),
+    # Staged import (PreCollection) review (staff)
+    path("precollections/", views.precollection_list, name="precollection_list"),
+    path(
+        "precollections/<int:pk>/reserve/",
+        views.precollection_reserve,
+        name="precollection_reserve",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/",
+        views.precollection_batch_review,
+        name="precollection_batch_review",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/submit/",
+        views.precollection_batch_submit,
+        name="precollection_batch_submit",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/release/",
+        views.precollection_batch_release,
+        name="precollection_batch_release",
+    ),
     # List and detail views
     path("", views.image_list, name="image_list"),
     path("stats/", views.image_stats, name="image_stats"),

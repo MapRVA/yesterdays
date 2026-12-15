@@ -50,6 +50,10 @@ export default defineConfig({
           __dirname,
           "./assets/js/pages/region_edit.ts",
         ),
+        precollection_review: path.resolve(
+          __dirname,
+          "./assets/js/pages/precollection_review.ts",
+        ),
         image_detail: path.resolve(
           __dirname,
           "./assets/js/pages/image_detail.js",

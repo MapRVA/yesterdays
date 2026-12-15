@@ -44,7 +44,7 @@ from prometheus_client import REGISTRY
 from images.management.commands.detect_addresses import (
     Command as DetectAddressesCommand,
 )
-from images import clip_client, policies
+from images import clip_client, importing, policies
 from images.admin import SiteSettingsAdminForm
 from images.contributors import get_top_georeferencers
 from images.models import (
@@ -61,15 +61,22 @@ from images.models import (
     GeoreferenceValidation,
     Image,
     ImageOfTheDay,
+    PreCollection,
+    PreImage,
+    RejectedPreImage,
+    ReviewBatch,
     SiteSettings,
     Source,
     SubjectMapping,
     TileVersion,
 )
 from images.tasks import (
+    cleanup_orphaned_pre_assets,
+    cleanup_stale_pre_image_slots,
     embed_image_url,
     generate_embeddings_batch,
     process_image,
+    promote_staged_images_sweep,
     reconcile_collection_contributor_stats,
     reconcile_collection_region_stats,
     reconcile_collection_stats,
@@ -85,6 +92,12 @@ from subjects.models import Subject, WikidataItem
 class RegionsMigrationTests(TransactionTestCase):
     migrate_from = ("images", "0063_duplicateimagepair_uuid")
     migrate_to = ("images", "0064_regions")
+
+    def tearDown(self):
+        # Put the schema back at the latest migrations, or every
+        # TransactionTestCase after this one runs against the 0064 tables.
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
 
     def test_legacy_content_is_backfilled(self):
         executor = MigrationExecutor(connection)
@@ -6896,3 +6909,484 @@ class DonateRedirectTests(TestCase):
         response = self.client.get(reverse("home"))
         self.assertTemplateUsed(response, "partials/global_home_trust.html")
         self.assertNotContains(response, "Donate to Yesterdays")
+
+
+
+# ---------------------------------------------------------------------------
+# Staged imports (PreCollection): review batches and ordered promotion
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def staged_task_mocks():
+    """Mute every Celery task the staged pipeline queues, and expose them."""
+    with (
+        patch("images.tasks.delete_r2_keys.delay") as delete_keys,
+        patch("images.tasks.promote_staged_images.delay") as promote,
+        patch("images.tasks.generate_pre_image_thumbnail.delay") as thumbnail,
+        patch("images.tasks.process_image.apply_async") as process,
+    ):
+        yield SimpleNamespace(
+            delete_keys=delete_keys,
+            promote=promote,
+            thumbnail=thumbnail,
+            process=process,
+        )
+
+
+def fake_r2(fail_on=None):
+    """An R2Uploader stand-in whose copies succeed, except for ``fail_on`` keys."""
+    r2 = Mock()
+
+    def copy(src, dest):
+        if fail_on and src in fail_on:
+            raise RuntimeError(f"copy failed for {src}")
+        return f"https://cdn.test/{dest}"
+
+    r2.copy_object.side_effect = copy
+    return r2
+
+
+class StagedImportTestMixin:
+    @classmethod
+    def setUpTestData(cls):
+        cls.source = Source.objects.create(
+            name="Staging Src", slug="staging-src", url="https://example.com"
+        )
+        cls.collection = Collection.objects.create(
+            source=cls.source,
+            name="Target",
+            slug="target",
+            url="https://example.com/target",
+        )
+        cls.importer = User.objects.create_user(username="osm_9001", is_staff=True)
+        cls.reviewer = User.objects.create_user(username="osm_9002", is_staff=True)
+        cls.other_reviewer = User.objects.create_user(
+            username="osm_9003", is_staff=True
+        )
+        cls.regular = User.objects.create_user(username="osm_9004")
+        cls.pc = PreCollection.objects.create(
+            target_collection=cls.collection, name="Queue A", created_by=cls.importer
+        )
+
+    def stage(self, n, status=PreImage.STATUS_READY, **kwargs):
+        """Create ``n`` staged images in order, as an allocation would."""
+        rows = []
+        for _ in range(n):
+            row = PreImage(
+                pre_collection=self.pc,
+                created_by=self.importer,
+                status=status,
+                original_date="1950",
+                edtf_date="1950",
+                **kwargs,
+            )
+            row.r2_key = f"pre/{row.uuid}.jpg"
+            row.permalink = f"https://cdn.test/{row.r2_key}"
+            rows.append(row)
+        rows = PreImage.objects.bulk_create(rows)
+        for row in rows:
+            PreImage.objects.filter(pk=row.pk).update(
+                title=f"Staged {row.pk}", ref=f"ref-{row.pk}"
+            )
+            row.title, row.ref = f"Staged {row.pk}", f"ref-{row.pk}"
+        return rows
+
+    def promote(self, r2=None, limit=100):
+        with staged_task_mocks(), self.captureOnCommitCallbacks(execute=True):
+            return importing.promote_ready_images(
+                self.collection.id, r2=r2 or fake_r2(), limit=limit, time_budget=60
+            )
+
+    def submit_all(self, batch, decision=True, user=None):
+        ids = batch.images.filter(keep__isnull=True).values_list("id", flat=True)
+        with staged_task_mocks() as tasks, self.captureOnCommitCallbacks(execute=True):
+            result = importing.submit_batch(
+                batch.uuid, user or batch.reviewer, {i: decision for i in ids}
+            )
+        return result, tasks
+
+
+class ReserveBatchTests(StagedImportTestMixin, TestCase):
+    def test_reserves_lowest_ready_undecided_images(self):
+        uploading = self.stage(1, status=PreImage.STATUS_UPLOADING)
+        ready = self.stage(5)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 3)
+        self.assertEqual(
+            list(batch.images.order_by("id").values_list("id", flat=True)),
+            [row.id for row in ready[:3]],
+        )
+        self.assertFalse(batch.images.filter(pk=uploading[0].pk).exists())
+        self.assertEqual(batch.reviewer, self.reviewer)
+
+    def test_resuming_returns_the_same_batch(self):
+        self.stage(5)
+        first = importing.reserve_batch(self.pc, self.reviewer, 2)
+        again = importing.reserve_batch(self.pc, self.reviewer, 2)
+        self.assertEqual(first.pk, again.pk)
+        self.assertEqual(again.images.count(), 2)
+
+    def test_reviewers_get_consecutive_non_overlapping_runs(self):
+        rows = self.stage(4)
+        a = importing.reserve_batch(self.pc, self.reviewer, 2)
+        b = importing.reserve_batch(self.pc, self.other_reviewer, 2)
+        self.assertEqual(
+            set(a.images.values_list("id", flat=True)), {rows[0].id, rows[1].id}
+        )
+        self.assertEqual(
+            set(b.images.values_list("id", flat=True)), {rows[2].id, rows[3].id}
+        )
+
+    def test_expired_batch_images_are_reservable_again(self):
+        rows = self.stage(2)
+        stale = importing.reserve_batch(self.pc, self.reviewer, 2)
+        ReviewBatch.objects.filter(pk=stale.pk).update(
+            expires_at=timezone.now() - datetime.timedelta(minutes=1)
+        )
+        fresh = importing.reserve_batch(self.pc, self.other_reviewer, 5)
+        self.assertEqual(
+            set(fresh.images.values_list("id", flat=True)), {r.id for r in rows}
+        )
+
+    def test_released_batch_images_are_reservable_again(self):
+        self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 2)
+        importing.release_batch(batch.uuid)
+        batch.refresh_from_db()
+        self.assertIsNotNone(batch.released_at)
+        self.assertEqual(batch.images.count(), 0)
+        again = importing.reserve_batch(self.pc, self.other_reviewer, 5)
+        self.assertEqual(again.images.count(), 2)
+
+    def test_nothing_to_reserve(self):
+        self.stage(1, status=PreImage.STATUS_UPLOADING)
+        self.assertIsNone(importing.reserve_batch(self.pc, self.reviewer, 10))
+
+
+class ConcurrentReserveTests(StagedImportTestMixin, TransactionTestCase):
+    """Two reviewers reserving at the same moment never share an image."""
+
+    def setUp(self):
+        self.setUpTestData()
+
+    def test_concurrent_reservations_do_not_overlap(self):
+        self.stage(6)
+        barrier = threading.Barrier(2)
+        batches = {}
+
+        def reserve(user):
+            try:
+                barrier.wait()
+                batch = importing.reserve_batch(self.pc, user, 4)
+                batches[user.pk] = set(batch.images.values_list("id", flat=True))
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=reserve, args=(user,))
+            for user in (self.reviewer, self.other_reviewer)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        a, b = batches[self.reviewer.pk], batches[self.other_reviewer.pk]
+        self.assertFalse(a & b)
+        self.assertEqual(len(a | b), 6)
+
+
+class SubmitBatchTests(StagedImportTestMixin, TestCase):
+    def test_keeps_are_queued_and_discards_deleted_and_tombstoned(self):
+        rows = self.stage(3)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 3)
+        decisions = {rows[0].id: True, rows[1].id: False, rows[2].id: True}
+        with staged_task_mocks() as tasks, self.captureOnCommitCallbacks(execute=True):
+            result = importing.submit_batch(batch.uuid, self.reviewer, decisions)
+
+        self.assertEqual((result.kept, result.discarded), (2, 1))
+        kept = PreImage.objects.filter(keep=True)
+        self.assertEqual(set(kept.values_list("id", flat=True)), {rows[0].id, rows[2].id})
+        self.assertEqual(kept.first().decided_by, self.reviewer)
+        self.assertFalse(PreImage.objects.filter(pk=rows[1].pk).exists())
+        tombstone = RejectedPreImage.objects.get()
+        self.assertEqual(tombstone.ref, rows[1].ref)
+        self.assertEqual(tombstone.target_collection, self.collection)
+        tasks.delete_keys.assert_called_once_with(
+            [rows[1].r2_key, f"pre/{rows[1].uuid}.thumb.webp"]
+        )
+        tasks.promote.assert_called_once_with(self.collection.id)
+        batch.refresh_from_db()
+        self.assertIsNotNone(batch.submitted_at)
+
+    def test_decisions_must_cover_exactly_the_batch(self):
+        rows = self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 2)
+        with self.assertRaises(importing.BatchError) as ctx:
+            importing.submit_batch(batch.uuid, self.reviewer, {rows[0].id: True})
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertFalse(PreImage.objects.filter(keep=True).exists())
+
+    def test_only_the_reviewer_can_submit(self):
+        rows = self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        with self.assertRaises(importing.BatchError) as ctx:
+            importing.submit_batch(batch.uuid, self.other_reviewer, {rows[0].id: True})
+        self.assertEqual(ctx.exception.status, 403)
+
+    def test_cannot_submit_twice(self):
+        self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        self.submit_all(batch)
+        with self.assertRaises(importing.BatchError):
+            importing.submit_batch(batch.uuid, self.reviewer, {})
+
+    def test_late_submit_succeeds_when_nobody_took_the_images(self):
+        self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 2)
+        ReviewBatch.objects.filter(pk=batch.pk).update(
+            expires_at=timezone.now() - datetime.timedelta(hours=1)
+        )
+        result, _ = self.submit_all(batch)
+        self.assertEqual(result.kept, 2)
+
+    def test_late_submit_fails_once_images_were_re_reserved(self):
+        rows = self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 2)
+        ReviewBatch.objects.filter(pk=batch.pk).update(
+            expires_at=timezone.now() - datetime.timedelta(hours=1)
+        )
+        importing.reserve_batch(self.pc, self.other_reviewer, 1)
+        with self.assertRaises(importing.BatchError) as ctx:
+            importing.submit_batch(
+                batch.uuid, self.reviewer, {r.id: True for r in rows}
+            )
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_reports_images_still_ahead_in_the_queue(self):
+        self.stage(2)
+        self.stage(2)
+        importing.reserve_batch(self.pc, self.reviewer, 2)
+        second = importing.reserve_batch(self.pc, self.other_reviewer, 2)
+        result, _ = self.submit_all(second)
+        self.assertEqual(result.waiting_on, 2)
+
+
+class PromotionOrderTests(StagedImportTestMixin, TestCase):
+    def promoted_titles(self):
+        return list(
+            Image.objects.filter(collection=self.collection)
+            .order_by("id")
+            .values_list("title", flat=True)
+        )
+
+    def test_later_batch_waits_for_earlier_batch(self):
+        rows = self.stage(6)
+        first = importing.reserve_batch(self.pc, self.reviewer, 3)
+        second = importing.reserve_batch(self.pc, self.other_reviewer, 3)
+
+        self.submit_all(second)
+        self.assertFalse(self.promote())
+        self.assertEqual(self.promoted_titles(), [])
+        self.assertEqual(PreImage.objects.filter(keep=True).count(), 3)
+
+        self.submit_all(first)
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [row.title for row in rows])
+        self.assertFalse(PreImage.objects.exists())
+
+    def test_discarded_batch_unblocks_the_queue(self):
+        rows = self.stage(4)
+        first = importing.reserve_batch(self.pc, self.reviewer, 2)
+        second = importing.reserve_batch(self.pc, self.other_reviewer, 2)
+        self.submit_all(second)
+        self.submit_all(first, decision=False)
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [row.title for row in rows[2:]])
+
+    def test_a_collection_has_at_most_one_pre_collection(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            PreCollection.objects.create(
+                target_collection=self.collection, name="Queue B"
+            )
+
+    def test_uploading_slot_at_the_head_blocks_promotion(self):
+        slot = self.stage(1, status=PreImage.STATUS_UPLOADING)[0]
+        rows = self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 5)
+        self.submit_all(batch)
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [])
+
+        PreImage.objects.filter(pk=slot.pk).update(
+            upload_expires_at=timezone.now() - datetime.timedelta(minutes=1)
+        )
+        with staged_task_mocks() as tasks, self.captureOnCommitCallbacks(execute=True):
+            cleanup_stale_pre_image_slots()
+        self.assertFalse(PreImage.objects.filter(pk=slot.pk).exists())
+        tasks.promote.assert_called_once_with(self.collection.id)
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [row.title for row in rows])
+
+    def test_promoted_image_carries_its_metadata_and_file(self):
+        row = self.stage(1, rotation=90, mirror="h", description="A street.")[0]
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 1))
+        r2 = fake_r2()
+        self.promote(r2=r2)
+        image = Image.objects.get(collection=self.collection)
+        self.assertEqual(image.title, row.title)
+        self.assertEqual(image.ref, row.ref)
+        self.assertEqual((image.rotation, image.mirror), (90, "h"))
+        self.assertEqual(image.description, "A street.")
+        self.assertEqual(image.edtf_date, "1950")
+        self.assertEqual(
+            image.permalink, f"https://cdn.test/images/{image.id}/original.jpg"
+        )
+        r2.copy_object.assert_called_once_with(
+            row.r2_key, f"images/{image.id}/original.jpg"
+        )
+
+    def test_failed_copy_stops_at_that_image_and_retries_later(self):
+        rows = self.stage(3)
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 3))
+
+        self.promote(r2=fake_r2(fail_on={rows[1].r2_key}))
+        self.assertEqual(self.promoted_titles(), [rows[0].title])
+        failed = PreImage.objects.get(pk=rows[1].pk)
+        self.assertIn("copy failed", failed.promotion_error)
+        self.assertEqual(failed.promotion_attempts, 1)
+        self.assertTrue(PreImage.objects.filter(pk=rows[2].pk).exists())
+
+        with patch("images.tasks.promote_staged_images.delay") as promote:
+            promote_staged_images_sweep()
+        promote.assert_called_once_with(self.collection.id)
+
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [row.title for row in rows])
+
+    def test_chunk_limit_leaves_the_rest_for_the_next_run(self):
+        rows = self.stage(3)
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 3))
+        self.assertTrue(self.promote(limit=2))
+        self.assertEqual(self.promoted_titles(), [r.title for r in rows[:2]])
+        self.assertFalse(self.promote(limit=2))
+        self.assertEqual(self.promoted_titles(), [r.title for r in rows])
+
+    def test_promotion_keeps_collection_stats_current(self):
+        self.stage(2)
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 2))
+        self.promote()
+        self.assertEqual(
+            CollectionStats.objects.get(pk=self.collection.pk).total_images, 2
+        )
+
+    def test_each_promoted_image_queues_one_processing_task(self):
+        self.stage(2)
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 2))
+        with staged_task_mocks() as tasks, self.captureOnCommitCallbacks(execute=True):
+            importing.promote_ready_images(
+                self.collection.id, r2=fake_r2(), limit=10, time_budget=60
+            )
+        self.assertEqual(tasks.process.call_count, 2)
+
+
+class OrphanedPreAssetCleanupTests(StagedImportTestMixin, TestCase):
+    def test_deletes_only_objects_without_a_row(self):
+        row = self.stage(1)[0]
+        orphan = "pre/00000000-0000-0000-0000-000000000000.jpg"
+        with patch("images.tasks.R2Uploader") as uploader_cls:
+            r2 = uploader_cls.return_value
+            r2.iter_keys.return_value = [row.r2_key, row.thumbnail_key, orphan]
+            cleanup_orphaned_pre_assets()
+        r2.delete_files.assert_called_once_with([orphan])
+
+
+class PreCollectionReviewViewTests(StagedImportTestMixin, TestCase):
+    def submit_url(self, batch):
+        return reverse("images:precollection_batch_submit", args=[batch.uuid])
+
+    def test_pages_require_staff(self):
+        self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        for url in (
+            reverse("images:precollection_list"),
+            reverse("images:precollection_batch_review", args=[batch.uuid]),
+        ):
+            self.client.logout()
+            self.assertEqual(self.client.get(url).status_code, 302)
+            self.client.force_login(self.regular)
+            self.assertEqual(self.client.get(url).status_code, 302)
+
+    def test_submit_requires_staff(self):
+        rows = self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        body = json.dumps({"decisions": {str(rows[0].id): "keep"}})
+        resp = self.client.post(self.submit_url(batch), body, content_type="application/json")
+        self.assertEqual(resp.status_code, 401)
+        self.client.force_login(self.regular)
+        resp = self.client.post(self.submit_url(batch), body, content_type="application/json")
+        self.assertEqual(resp.status_code, 403)
+        self.assertFalse(PreImage.objects.filter(keep=True).exists())
+
+    def test_list_shows_queue_counts(self):
+        self.stage(3)
+        self.stage(1, status=PreImage.STATUS_UPLOADING)
+        self.client.force_login(self.reviewer)
+        resp = self.client.get(reverse("images:precollection_list"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "3 awaiting review")
+        self.assertContains(resp, "1 uploading")
+
+    def test_reserve_review_and_submit(self):
+        rows = self.stage(2)
+        self.client.force_login(self.reviewer)
+        resp = self.client.post(
+            reverse("images:precollection_reserve", args=[self.pc.pk]), {"size": 5}
+        )
+        batch = ReviewBatch.objects.get()
+        self.assertRedirects(
+            resp, reverse("images:precollection_batch_review", args=[batch.uuid])
+        )
+
+        page = self.client.get(resp.url)
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, rows[0].title)
+        self.assertFalse(page.context["read_only"])
+
+        body = json.dumps(
+            {"decisions": {str(rows[0].id): "keep", str(rows[1].id): "discard"}}
+        )
+        with staged_task_mocks(), self.captureOnCommitCallbacks(execute=True):
+            resp = self.client.post(
+                self.submit_url(batch), body, content_type="application/json"
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["kept"], 1)
+        self.assertEqual(resp.json()["discarded"], 1)
+
+    def test_submit_rejects_undecided_images(self):
+        rows = self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        self.client.force_login(self.reviewer)
+        body = json.dumps({"decisions": {str(rows[0].id): "maybe"}})
+        resp = self.client.post(self.submit_url(batch), body, content_type="application/json")
+        self.assertEqual(resp.status_code, 400)
+
+    def test_other_staff_see_the_batch_read_only(self):
+        self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        self.client.force_login(self.other_reviewer)
+        page = self.client.get(
+            reverse("images:precollection_batch_review", args=[batch.uuid])
+        )
+        self.assertTrue(page.context["read_only"])
+
+    def test_any_staff_can_release_a_batch(self):
+        self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        self.client.force_login(self.other_reviewer)
+        self.client.post(
+            reverse("images:precollection_batch_release", args=[batch.uuid])
+        )
+        batch.refresh_from_db()
+        self.assertIsNotNone(batch.released_at)

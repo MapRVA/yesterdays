@@ -410,6 +410,14 @@ CELERY_TASK_ROUTES = {
     "images.tasks.generate_iiif_tiles": {"queue": "background"},
     "images.tasks.cleanup_old_image_assets": {"queue": "background"},
     "images.tasks.cleanup_stale_import_slots": {"queue": "background"},
+    # Staged (PreCollection) imports: review thumbnails, ordered promotion
+    # into the target collection, and cleanup of the pre/ staging prefix
+    "images.tasks.generate_pre_image_thumbnail": {"queue": "background"},
+    "images.tasks.promote_staged_images": {"queue": "background"},
+    "images.tasks.promote_staged_images_sweep": {"queue": "background"},
+    "images.tasks.delete_r2_keys": {"queue": "background"},
+    "images.tasks.cleanup_stale_pre_image_slots": {"queue": "background"},
+    "images.tasks.cleanup_orphaned_pre_assets": {"queue": "background"},
     "images.tasks.reconcile_collection_stats": {"queue": "background"},
     "images.tasks.reconcile_collection_region_stats": {"queue": "background"},
     "images.tasks.reconcile_collection_contributor_stats": {"queue": "background"},
@@ -481,6 +489,21 @@ CELERY_BEAT_SCHEDULE = {
     "cleanup-stale-import-slots": {
         "task": "images.tasks.cleanup_stale_import_slots",
         "schedule": 3600.0,  # every hour
+    },
+    "cleanup-stale-pre-image-slots": {
+        "task": "images.tasks.cleanup_stale_pre_image_slots",
+        "schedule": 3600.0,  # every hour
+    },
+    "promote-staged-images-sweep": {
+        # Backstop for the promotion queued on each review submit: picks up
+        # anything a worker restart or a failed copy left waiting
+        "task": "images.tasks.promote_staged_images_sweep",
+        "schedule": 600.0,
+        "options": {"expires": 595},
+    },
+    "cleanup-orphaned-pre-assets": {
+        "task": "images.tasks.cleanup_orphaned_pre_assets",
+        "schedule": crontab(hour=4, minute=15),
     },
     "reconcile-collection-stats": {
         "task": "images.tasks.reconcile_collection_stats",
@@ -692,6 +715,29 @@ ALBUM_DESCRIPTION_MAX_LENGTH = int(os.getenv("ALBUM_DESCRIPTION_MAX_LENGTH", "10
 
 # Maximum number of image IDs accepted by a single bulk request.
 BULK_MAX_IMAGE_IDS = int(os.getenv("BULK_MAX_IMAGE_IDS", "500"))
+
+# PreCollection review: staged imports are reviewed by staff in reserved
+# batches, then promoted into their target collection in import order.
+# Default and maximum images per reserved review batch.
+PRECOLLECTION_BATCH_SIZE = int(os.getenv("PRECOLLECTION_BATCH_SIZE", "100"))
+PRECOLLECTION_BATCH_MAX = int(os.getenv("PRECOLLECTION_BATCH_MAX", "500"))
+# How long a reservation holds its images before others may take them.
+PRECOLLECTION_RESERVATION_HOURS = int(
+    os.getenv("PRECOLLECTION_RESERVATION_HOURS", "24")
+)
+# Images per promote_staged_images run, and how long one run may spend before
+# handing the rest to its successor (well inside CELERY_TASK_SOFT_TIME_LIMIT).
+PRECOLLECTION_PROMOTE_CHUNK = int(os.getenv("PRECOLLECTION_PROMOTE_CHUNK", "25"))
+PRECOLLECTION_PROMOTE_TIME_BUDGET = int(
+    os.getenv("PRECOLLECTION_PROMOTE_TIME_BUDGET", "60")
+)
+# Upload slots per allocation request, and items per staged commit request.
+PRECOLLECTION_UPLOAD_MAX_SLOTS = int(
+    os.getenv("PRECOLLECTION_UPLOAD_MAX_SLOTS", "100")
+)
+# An upload slot still awaiting its file or metadata after this long is
+# deleted, so it stops holding up the promotion queue behind it.
+PRECOLLECTION_UPLOAD_TTL_HOURS = int(os.getenv("PRECOLLECTION_UPLOAD_TTL_HOURS", "24"))
 
 # Polygon georeference geometry limits, checked structurally on the GeoJSON
 # before any GEOS parsing or database work happens.

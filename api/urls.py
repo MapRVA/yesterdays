@@ -7,6 +7,9 @@ router = DefaultRouter()
 router.register("users", views.UserViewSet, basename="user")
 router.register("sources", views.SourceViewSet, basename="source")
 router.register("collections", views.CollectionViewSet, basename="collection")
+router.register(
+    "pre-collections", views.PreCollectionViewSet, basename="pre-collection"
+)
 router.register("images", views.ImageViewSet, basename="image")
 router.register("subjects", views.SubjectViewSet, basename="subject")
 router.register("licenses", views.LicenseViewSet, basename="license")
