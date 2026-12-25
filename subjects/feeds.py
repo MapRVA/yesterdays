@@ -1,54 +1,68 @@
-import uuid
-
 from django.contrib.syndication.views import Feed
+from django.db.models import Max, Q
 from django.shortcuts import get_object_or_404
 from django.utils.feedgenerator import Rss201rev2Feed
 
 from images.models import Image
 from subjects.models import Subject
 
-class SubjectActivityFeed(Feed):
-    """
-    Subject-specific RSS feed showing new photos tagged with a given subject.
-    """
-    feed_type = Rss201rev2Feed
+MAX_ITEMS = 50
 
-    def get_object(self, request, subject_slug):
-        # Grabs the subject object when the URL is requested
-        return get_object_or_404(Subject, slug=subject_slug)
+
+class SubjectActivityFeed(Feed):
+    """Subject-specific RSS feed showing searchable images tagged with a subject."""
+
+    feed_type = Rss201rev2Feed
+    item_guid_is_permalink = False
+
+    def get_object(self, request, qid):
+        return get_object_or_404(
+            Subject.objects.select_related("wikidata_item"),
+            wikidata_item__wikidata_id=qid,
+        )
 
     def title(self, subject):
-        return f"Yesterdays - New images for {subject.name}"
+        return f"Yesterdays – {subject.title}"
 
     def link(self, subject):
         return subject.get_absolute_url()
 
     def description(self, subject):
-        return f"Latest images tagged with: {subject.name}."
+        return f"Latest images tagged with {subject.title} on Yesterdays."
 
     def items(self, subject):
-        # Assuming SubjectMapping links Image and Subject via a ForeignKey to Subject.
-        # The related lookup name (`subjectmapping__subject`) might need to be tweaked
-        # depending on your exact ForeignKey setup in SubjectMapping.
-        return Image.objects.filter(
-            subjectmapping__subject=subject,
-        ).distinct().order_by('-created_at')[:50]
+        relevant_subject_ids = list(
+            Subject.objects.filter(
+                Q(pk=subject.pk) | Q(ancestors__ancestor=subject.wikidata_item)
+            )
+            .values_list("pk", flat=True)
+            .distinct()
+        )
+        return (
+            Image.objects.filter(
+                subject_mappings__subject_id__in=relevant_subject_ids,
+                is_searchable=True,
+            )
+            .annotate(
+                tagged_at=Max(
+                    "subject_mappings__created_at",
+                    filter=Q(subject_mappings__subject_id__in=relevant_subject_ids),
+                )
+            )
+            .order_by("-tagged_at", "-id")[:MAX_ITEMS]
+        )
 
     def item_title(self, image):
-        return f"New image tagged: {image.title}"
+        return image.title or f"Image #{image.id}"
 
     def item_description(self, image):
-        return image.description
+        return image.description or ""
 
-    def item_link(self, item):
-        return item.get_absolute_url()
+    def item_link(self, image):
+        return image.get_absolute_url()
 
     def item_pubdate(self, image):
-        return image.created_at
+        return getattr(image, "tagged_at", None) or image.created_at
 
-    def item_guid(self, subject):
-        """
-        Set a random UUID for each item, so that the exact same session can appear in
-        multiple feeds if necessary and won't be filtered by RSS clients.
-        """
-        return str(uuid.uuid4())
+    def item_guid(self, image):
+        return f"yesterdays:subject-image:{image.pk}"
