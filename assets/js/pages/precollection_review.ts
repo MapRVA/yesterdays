@@ -50,6 +50,7 @@ interface PrecollectionReview {
   markRemaining(decision: Decision): void;
   clearAll(): void;
   move(delta: number): void;
+  focusFirstUndecided(): void;
   openLightbox(index: number): void;
   closeLightbox(): void;
   submit(): Promise<void>;
@@ -210,6 +211,17 @@ window.Alpine.data("precollectionReview", function (): PrecollectionReview {
           .getElementById(`pi-card-${image.id}`)
           ?.scrollIntoView({ block: "nearest" });
       }
+    },
+
+    focusFirstUndecided() {
+      const index = this.images.findIndex((image) => !(image.id in this.decisions));
+      const image = this.images[index];
+      if (!image) return;
+      this.focus = index;
+      // Centered so the sticky toolbar can't cover the card.
+      document
+        .getElementById(`pi-card-${image.id}`)
+        ?.scrollIntoView({ block: "center" });
     },
 
     openLightbox(index) {

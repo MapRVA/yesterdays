@@ -26,27 +26,33 @@
         </div>
 
         {% if not read_only %}
-        {# Keep Enter from reaching the page's shortcut handler, which would enlarge an image instead #}
-        <div class="dropdown" @keydown.enter.stop>
-            <button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">
-                Actions
+        <div class="d-flex flex-wrap gap-2">
+            {# .enter.stop keeps Enter from reaching the page's shortcut handler, which would enlarge an image instead #}
+            {# Blurring hands the keyboard back to the shortcuts, so Enter then enlarges the image just focused #}
+            <button type="button" class="btn btn-outline-secondary btn-sm" @click="focusFirstUndecided(); $el.blur()" @keydown.enter.stop :disabled="undecidedCount === 0">
+                First Unlabeled
             </button>
-            <ul class="dropdown-menu dropdown-menu-end">
-                <li>
-                    <button type="button" class="dropdown-item" @click="markRemaining('keep')" :disabled="undecidedCount === 0">
-                        Mark remaining keep
-                    </button>
-                </li>
-                <li>
-                    <button type="button" class="dropdown-item" @click="markRemaining('discard')" :disabled="undecidedCount === 0">
-                        Mark remaining discard
-                    </button>
-                </li>
-                <li><hr class="dropdown-divider"></li>
-                <li>
-                    <button type="button" class="dropdown-item" @click="clearAll()">Clear all</button>
-                </li>
-            </ul>
+            <div class="dropdown" @keydown.enter.stop>
+                <button type="button" class="btn btn-outline-secondary btn-sm dropdown-toggle" data-bs-toggle="dropdown" aria-expanded="false">
+                    Actions
+                </button>
+                <ul class="dropdown-menu dropdown-menu-end">
+                    <li>
+                        <button type="button" class="dropdown-item" @click="markRemaining('keep')" :disabled="undecidedCount === 0">
+                            Mark remaining keep
+                        </button>
+                    </li>
+                    <li>
+                        <button type="button" class="dropdown-item" @click="markRemaining('discard')" :disabled="undecidedCount === 0">
+                            Mark remaining discard
+                        </button>
+                    </li>
+                    <li><hr class="dropdown-divider"></li>
+                    <li>
+                        <button type="button" class="dropdown-item" @click="clearAll()">Clear all</button>
+                    </li>
+                </ul>
+            </div>
         </div>
         {% endif %}
     </div>
