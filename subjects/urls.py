@@ -2,6 +2,7 @@ from django.urls import path, register_converter
 
 from . import views
 from .converters import SubjectKeyConverter
+from .feeds import SubjectActivityFeed
 
 register_converter(SubjectKeyConverter, "subject")
 
@@ -13,6 +14,7 @@ urlpatterns = [
     path("map/", views.subjects_map, name="subjects_map"),
     path("<subject:qid>/", views.subject_detail, name="subject_detail"),
     path("<subject:qid>/edit/", views.subject_edit, name="subject_edit"),
+    path("<subject:qid>/feed/", SubjectActivityFeed(), name="subject_feed"),
     path(
         "<subject:qid>/similar/",
         views.find_similar_images_to_subject,
@@ -32,6 +34,12 @@ urlpatterns = [
         views.legacy_subject_redirect,
         {"view_name": "subjects:subject_similar_images"},
         name="legacy_subject_similar_images",
+    ),
+    path(
+        "<slug:legacy_slug>/feed/",
+        views.legacy_subject_redirect,
+        {"view_name": "subjects:subject_feed"},
+        name="legacy_subject_feed",
     ),
     # API endpoints
     path(
