@@ -59,6 +59,7 @@ PROMOTED_FIELDS = (
     "edtf_date",
     "rotation",
     "mirror",
+    "region",
     "source_point",
 )
 
@@ -100,6 +101,7 @@ def commit_fields(data):
         "license": license_,
         "rotation": data.get("rotation", 0),
         "mirror": data.get("mirror", "none"),
+        "region": data.get("region"),
     }
 
 
