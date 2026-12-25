@@ -1,95 +1,200 @@
-import uuid
-from itertools import chain
-from operator import attrgetter
-
 from django.contrib.syndication.views import Feed
+from django.shortcuts import get_object_or_404
 from django.urls import reverse
 from django.utils.feedgenerator import Rss201rev2Feed
 
-
-from activity.models import (
-    GeoreferenceGroup,
-    SitewideMilestone,
-    SubjectIntroduction,
-    UserMilestone,
-    CollectionIntroduction,
-)
+from activity.views import DEFAULT_EVENT_TYPES, get_activity_events
+from regions.models import Region
+from subjects.sparql_safety import looks_like_qid
 
 MAX_ITEMS = 50
 
 
+def _resolve_region_or_404(region_key):
+    """Resolve a region from a Wikidata Q-ID, ``QID-slug``, or Region slug."""
+    qs = Region.objects.select_related("wikidata_item")
+    if looks_like_qid(region_key):
+        return get_object_or_404(qs, wikidata_item__wikidata_id=region_key)
+    prefix = region_key.split("-", 1)[0]
+    if looks_like_qid(prefix):
+        return get_object_or_404(qs, wikidata_item__wikidata_id=prefix)
+    return get_object_or_404(qs, slug=region_key)
+
+
+def _display_name(user):
+    return user.get_display_name() if hasattr(user, "get_display_name") else user.username
+
+
+def _member_image_summary(members, total_count, max_titles=5):
+    titles = [
+        member.image.title or "Untitled"
+        for member in members[:max_titles]
+        if member.image is not None
+    ]
+    if not titles:
+        return ""
+    summary = ", ".join(titles)
+    if total_count > len(titles):
+        summary += f", and {total_count - len(titles)} more"
+    return summary
+
+
 class SitewideActivityFeed(Feed):
-    """
-    Site-wide RSS feed showing the latest georeferences, subjects, and milestones.
-    """
+    """RSS feed mirroring the activity feed, sitewide or scoped to a Region."""
+
     feed_type = Rss201rev2Feed
-    title = "Yesterdays - Site-wide Activity"
-    link = "/activity/"  # Update with your main activity page URL
-    description = "The latest georeferences subjects, and milestones in Yesterdays."
+    item_guid_is_permalink = False
 
-    def items(self):
-        # Fetch the most recent items of each activity type.
-        georefs = GeoreferenceGroup.objects.all().order_by('-ended_at')[:MAX_ITEMS]
-        user_milestones = UserMilestone.objects.all().order_by('-reached_at')[:MAX_ITEMS]
-        sitewide_milestones = SitewideMilestone.objects.all().order_by('-created_at')[:MAX_ITEMS]
-        subjects = SubjectIntroduction.objects.all().order_by('-reached_at')[:MAX_ITEMS]
-        collections = CollectionIntroduction.objects.all().order_by('-created_at')[:MAX_ITEMS]
+    def get_object(self, request, region_key=None):
+        if region_key is None:
+            return None
+        return _resolve_region_or_404(region_key)
 
-        # Chain them together and sort chronologically
-        combined = sorted(
-            chain(georefs, subjects, user_milestones, sitewide_milestones, collections),
-            key=attrgetter('created_at', 'reached_at', 'ended_at'),
-            reverse=True,
+    def title(self, region):
+        if region is not None:
+            return f"Yesterdays – Activity in {region.long_name}"
+        return "Yesterdays – Activity Feed"
+
+    def link(self, region):
+        base = reverse("activity:feed")
+        if region is not None:
+            return f"{base}?region={region.wikidata_item.wikidata_id}"
+        return base
+
+    def description(self, region):
+        if region is not None:
+            return f"Recent georeferences, comments, subjects, collections, and milestones in {region.long_name} on Yesterdays."
+        return "Recent georeferences, comments, subjects, collections, and milestones on Yesterdays."
+
+    def items(self, region):
+        return get_activity_events(
+            limit=MAX_ITEMS,
+            event_types=DEFAULT_EVENT_TYPES,
+            region=region,
         )
-        return combined[:MAX_ITEMS]
 
     def item_title(self, item):
-        if isinstance(item, GeoreferenceGroup):
-            return f"Images georeferenced by {getattr(item, 'user', 'a user')}"
-        elif isinstance(item, SubjectIntroduction):
-            return f"New subject added: {item.subject.title}"
-        elif isinstance(item, UserMilestone):
-            return f"{item.user.username} reached {item.count} georeferences!"
-        elif isinstance(item, SitewideMilestone):
-            return f"Yesterdays reached {item.count} images georeferenced!"
-        elif isinstance(item, CollectionIntroduction):
-            return f"New collection added: {item.collection.name}"
-        return str(item)
+        event_type, event, _timestamp = item
+        if event_type == "group":
+            count = getattr(event, "feed_count", event.count)
+            noun = "an image" if count == 1 else f"{count} images"
+            if event.user:
+                return f"{_display_name(event.user)} georeferenced {noun}"
+            actor = "An anonymous user" if count == 1 else "Anonymous user(s)"
+            return f"{actor} georeferenced {noun}"
+        if event_type == "comment":
+            image_title = event.image.title or "an image"
+            return f"{_display_name(event.commented_by)} commented on {image_title}"
+        if event_type == "milestone":
+            return f"{_display_name(event.user)} reached {event.count} georeferences!"
+        if event_type == "sitewide":
+            return f"Yesterdays reached {event.count} images georeferenced!"
+        if event_type == "validation":
+            image_title = event.image.title or "an image"
+            return (
+                f"{_display_name(event.validated_by)} marked a georeference as "
+                f"{event.validation} on {image_title}"
+            )
+        if event_type == "subject":
+            actor = _display_name(event.user)
+            count = getattr(event, "feed_count", event.count)
+            members = getattr(event, "feed_members", [])
+            subject_title = event.subject.title if event.subject else "a deleted subject"
+            if event.action == "added":
+                if count == 1 and members and members[0].image:
+                    return f"{actor} added subject {subject_title} to {members[0].image.title or 'an image'}"
+                return f"{actor} added subject {subject_title} to {count} images"
+            if event.action == "removed":
+                if count == 1 and members and members[0].image:
+                    return f"{actor} removed subject {subject_title} from {members[0].image.title or 'an image'}"
+                return f"{actor} removed subject {subject_title} from {count} images"
+            image_title = (
+                members[0].image.title or "an image"
+                if members and members[0].image
+                else "an image"
+            )
+            return f"{actor} reordered subjects on {image_title}"
+        if event_type == "new_subject":
+            if event.user:
+                return f"{_display_name(event.user)} introduced a new subject: {event.subject.title}"
+            return f"New subject: {event.subject.title}"
+        if event_type == "new_collection":
+            return f"New collection: {event.collection.name}"
+        return str(event)
 
     def item_description(self, item):
-        if isinstance(item, GeoreferenceGroup):
-            count = getattr(item, 'count', 'Multiple')
-            return f"{count} images were recently georeferenced."
-        elif isinstance(item, SubjectIntroduction):
-            return "A new subject was introduced to the catalog."
-        elif isinstance(item, UserMilestone):
-            return "A user has reached a new georeferencing milestone."
-        elif isinstance(item, SitewideMilestone):
-            return "The community has reached a new site-wide milestone."
-        elif isinstance(item, CollectionIntroduction):
-            return "A new collection was introduced to the catalog."
-        return str(item)
+        event_type, event, _timestamp = item
+        if event_type == "group":
+            count = getattr(event, "feed_count", event.count)
+            members = getattr(event, "feed_members", [])
+            summary = _member_image_summary(members, count)
+            if summary:
+                return f"Georeferenced: {summary}."
+            noun = "1 image was" if count == 1 else f"{count} images were"
+            return f"{noun} georeferenced."
+        if event_type == "comment":
+            return event.text
+        if event_type == "milestone":
+            return (
+                f"{_display_name(event.user)} reached a milestone of "
+                f"{event.count} georeferenced images."
+            )
+        if event_type == "sitewide":
+            return f"The community has georeferenced {event.count} historical images."
+        if event_type == "validation":
+            return event.notes or f"Georeference marked as {event.validation}."
+        if event_type == "subject":
+            count = getattr(event, "feed_count", event.count)
+            members = getattr(event, "feed_members", [])
+            summary = _member_image_summary(members, count)
+            return summary or str(event)
+        if event_type == "new_subject":
+            return (
+                event.subject.wikidata_item.description
+                or f"New subject introduced: {event.subject.title}."
+            )
+        if event_type == "new_collection":
+            return (
+                event.collection.description
+                or f"{event.collection.name} ({event.collection.source.name}) was added to Yesterdays."
+            )
+        return str(event)
 
     def item_link(self, item):
-        # Default to method if the model has one. Covers Image, Subject, Collection
-        if hasattr(item, 'get_absolute_url'):
-            return item.get_absolute_url()
-        elif isinstance(item, SubjectIntroduction):
-            return item.subject.get_absolute_url()
-        elif isinstance(item, UserMilestone):
-            return reverse("user_profile", kwargs={"username": item.user.username})
-        elif isinstance(item, CollectionIntroduction):
-            return item.collection.get_absolute_url()
-
-        # GeoreferenceGroup and SitewideMilestone go nowhere?
-        return "/activity/"
+        event_type, event, _timestamp = item
+        if event_type == "group":
+            count = getattr(event, "feed_count", event.count)
+            members = getattr(event, "feed_members", [])
+            if count == 1 and members and members[0].image is not None:
+                return members[0].image.get_absolute_url()
+            return reverse("activity:feed")
+        if event_type == "comment":
+            return event.image.get_absolute_url()
+        if event_type == "milestone":
+            return reverse("user_profile", kwargs={"username": _display_name(event.user)})
+        if event_type == "sitewide":
+            return reverse("activity:feed")
+        if event_type == "validation":
+            return event.image.get_absolute_url()
+        if event_type == "subject":
+            count = getattr(event, "feed_count", event.count)
+            members = getattr(event, "feed_members", [])
+            if count == 1 and members and members[0].image is not None:
+                return members[0].image.get_absolute_url()
+            if event.subject is not None:
+                return event.subject.get_absolute_url()
+            return reverse("activity:feed")
+        if event_type == "new_subject":
+            return event.subject.get_absolute_url()
+        if event_type == "new_collection":
+            return event.collection.get_absolute_url()
+        return reverse("activity:feed")
 
     def item_pubdate(self, item):
-        return getattr(item, 'created_at', None) or getattr(item, 'reached_at', None) or getattr(item, 'ended_at', None)
+        return item[2]
 
     def item_guid(self, item):
-        """
-        Set a random UUID for each item, so that the exact same session can appear in
-        multiple feeds if necessary and won't be filtered by RSS clients.
-        """
-        return str(uuid.uuid4())
+        event_type, event, _timestamp = item
+        if event_type == "validation":
+            return f"yesterdays:activity:validation:{event.__class__.__name__.lower()}:{event.pk}"
+        return f"yesterdays:activity:{event_type}:{event.pk}"
