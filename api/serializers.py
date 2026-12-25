@@ -37,6 +37,7 @@ from images.models import (
     PreCollection,
     Source,
 )
+from regions.models import Region
 from subjects.models import OsmElement, Subject, WikidataItem
 from subjects.sparql_safety import looks_like_qid
 
@@ -562,6 +563,24 @@ class SubjectRelatedField(serializers.SlugRelatedField):
             self.fail("ambiguous", value=data)
 
 
+class RegionRelatedField(serializers.SlugRelatedField):
+    """Resolve a region from its Wikidata Q-ID or its unique slug.
+
+    Blank strings are treated as omitted (None) so import payloads can pass
+    ``""`` or ``null`` interchangeably.
+    """
+
+    def to_internal_value(self, data):
+        if data == "":
+            return None
+        if looks_like_qid(data):
+            try:
+                return self.get_queryset().get(wikidata_item__wikidata_id=data)
+            except Region.DoesNotExist:
+                self.fail("does_not_exist", slug_name="wikidata_id", value=data)
+        return super().to_internal_value(data)
+
+
 class ImportMetadataSerializer(serializers.Serializer):
     """Image metadata supplied when committing an uploaded file."""
 
@@ -591,6 +610,13 @@ class ImportMetadataSerializer(serializers.Serializer):
         queryset=Subject.objects.all(),
         required=False,
         default=list,
+    )
+    region = RegionRelatedField(
+        slug_field="slug",
+        queryset=Region.objects.all(),
+        required=False,
+        allow_null=True,
+        default=None,
     )
 
     def validate_edtf_date(self, value):
