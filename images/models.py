@@ -1651,6 +1651,14 @@ class PreImage(models.Model):
         blank=True,
         help_text="Subjects to attach on promotion, in order",
     )
+    region = models.ForeignKey(
+        "regions.Region",
+        null=True,
+        blank=True,
+        on_delete=models.PROTECT,
+        related_name="pre_images",
+        help_text="Region to assign on promotion; falls back to the collection's, then the source's",
+    )
     source_point = gis_models.PointField(
         null=True,
         blank=True,

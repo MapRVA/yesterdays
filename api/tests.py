@@ -33,6 +33,7 @@ from images.models import (
     SubjectMapping,
     SubjectMappingActivity,
 )
+from regions.models import Region
 from subjects.models import OsmElement, Subject, WikidataItem
 
 POLYGON_COORDS = (
@@ -2120,3 +2121,131 @@ class StagedImportApiTests(ApiFixturesMixin, TestCase):
         self.assertEqual(tasks["process_image"].call_count, 1)
         r2.delete_file.assert_called_once_with("imports/abc.jpg")
         self.assertEqual(image.subject_mappings.get().subject, self.subject)
+
+    # -- optional region on direct and staged import -------------------------
+
+    def _create_region(self, qid="Q65", slug="los-angeles", name="Los Angeles"):
+        (item,) = WikidataItem.objects.bulk_create(
+            [WikidataItem(wikidata_id=qid, title=name)]
+        )
+        return Region.objects.create(
+            short_name=name,
+            long_name=f"{name}, California",
+            slug=slug,
+            wikidata_item=item,
+            wikidata_coordinate_location=Point(-118.2437, 34.0522, srid=4326),
+        )
+
+    def test_direct_import_accepts_region_by_slug_and_qid(self):
+        self.r2_patch()
+        self.tasks_patch()
+        region = self._create_region()
+
+        for region_value in ("los-angeles", "Q65"):
+            with self.subTest(region=region_value):
+                slot = ImportSlot.objects.create(
+                    collection=self.collection_b,
+                    created_by=self.importer,
+                    s3_key=f"imports/{region_value}.jpg",
+                )
+                resp = self.post(
+                    "/api/v2/import/commit/",
+                    {
+                        "slot_id": str(slot.slot_id),
+                        "title": f"Direct {region_value}",
+                        "original_date": "1950",
+                        "edtf_date": "1950",
+                        "region": region_value,
+                    },
+                )
+                self.assertEqual(resp.status_code, 201)
+                image = Image.objects.get(pk=resp.json()["image_id"])
+                self.assertEqual(image.region, region)
+
+    def test_direct_import_treats_omitted_null_and_blank_region_as_none(self):
+        self.r2_patch()
+        self.tasks_patch()
+
+        for label, extra in (("omitted", {}), ("null", {"region": None}), ("blank", {"region": ""})):
+            with self.subTest(case=label):
+                slot = ImportSlot.objects.create(
+                    collection=self.collection_b,
+                    created_by=self.importer,
+                    s3_key=f"imports/{label}.jpg",
+                )
+                resp = self.post(
+                    "/api/v2/import/commit/",
+                    {
+                        "slot_id": str(slot.slot_id),
+                        "title": f"Direct {label}",
+                        "original_date": "1950",
+                        "edtf_date": "1950",
+                        **extra,
+                    },
+                )
+                self.assertEqual(resp.status_code, 201)
+                image = Image.objects.get(pk=resp.json()["image_id"])
+                self.assertIsNone(image.region)
+
+    def test_direct_import_rejects_unknown_region_slug_or_qid(self):
+        self.r2_patch()
+        self.tasks_patch()
+
+        for bad_region in ("nonexistent-region", "Q99999999"):
+            with self.subTest(region=bad_region):
+                slot = ImportSlot.objects.create(
+                    collection=self.collection_b,
+                    created_by=self.importer,
+                    s3_key="imports/bad-region.jpg",
+                )
+                resp = self.post(
+                    "/api/v2/import/commit/",
+                    {
+                        "slot_id": str(slot.slot_id),
+                        "title": "Bad Region",
+                        "original_date": "1950",
+                        "edtf_date": "1950",
+                        "region": bad_region,
+                    },
+                )
+                self.assertEqual(resp.status_code, 400)
+                self.assertIn("region", resp.json())
+                self.assertTrue(ImportSlot.objects.filter(pk=slot.pk).exists())
+
+    def test_staged_commit_and_promotion_preserves_region(self):
+        r2 = self.r2_patch()
+        self.tasks_patch()
+        region = self._create_region()
+
+        uuid = self.allocate([{}]).json()["items"][0]["pre_image_uuid"]
+        resp = self.post(
+            f"{self.base}/commit/",
+            {"items": [self.metadata(uuid, region="los-angeles")]},
+        )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["results"][0]["status"], "ready")
+
+        pre_image = PreImage.objects.get(uuid=uuid)
+        self.assertEqual(pre_image.region, region)
+
+        PreImage.objects.filter(pk=pre_image.pk).update(keep=True)
+        with self.captureOnCommitCallbacks(execute=True):
+            importing.promote_ready_images(
+                self.collection.pk, r2=r2, limit=10, time_budget=60
+            )
+        image = Image.objects.filter(collection=self.collection).latest("id")
+        self.assertEqual(image.region, region)
+
+    def test_staged_commit_rejects_unknown_region_per_item(self):
+        self.r2_patch()
+        self.tasks_patch()
+
+        uuid = self.allocate([{}]).json()["items"][0]["pre_image_uuid"]
+        resp = self.post(
+            f"{self.base}/commit/",
+            {"items": [self.metadata(uuid, region="no-such-region")]},
+        )
+        self.assertEqual(resp.status_code, 200)
+        result = resp.json()["results"][0]
+        self.assertEqual(result["status"], "invalid")
+        self.assertIn("region", result["errors"])
