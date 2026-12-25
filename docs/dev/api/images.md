@@ -430,6 +430,7 @@ Creates the `Image` row and moves the uploaded file to its permanent location.
 | `rotation`      | integer | no       | Display rotation in degrees clockwise: `0`, `90`, `180`, or `270`. Default `0`. |
 | `mirror`        | string  | no       | Display mirror: `"none"`, `"h"`, or `"v"`. Default `"none"`. |
 | `subjects`      | array   | no       | List of [Subjects](subjects.md) to tag on the image, in the order given, each identified by its Wikidata Q-ID (e.g. `"Q5881191"`). Each must match an existing subject; unknown values are rejected. A subject's `slug` is also accepted, but slugs are not unique and one shared by several subjects is rejected, so prefer Q-IDs. Default `[]`. |
+| `region`        | string  | no       | Region to assign to the image, identified by its `slug` (e.g. `"los-angeles"`) or Wikidata Q-ID (e.g. `"Q65"`). Must match an existing region; unknown values are rejected. When omitted, `null`, or `""`, the image inherits its region from its collection (or source). |
 
 The image bytes are uploaded as-is — `rotation` and `mirror` are stored as display metadata and applied at render time, not baked into the file. If you want the canonical bytes to be physically oriented, bake the transform in *before* uploading.
 
@@ -457,6 +458,7 @@ Example response (201 Created):
 | 400  | `title: This field is required.`                            | A required field is missing or empty. |
 | 400  | `subjects: Object with wikidata_id=... does not exist.`     | One of the provided Q-IDs doesn't match an existing subject (`slug=...` when a slug was given). |
 | 400  | `subjects: More than one subject has the slug ...; use its Wikidata Q-ID instead.` | The slug is shared by several subjects. |
+| 400  | `region: Object with slug=... does not exist.`              | The provided region slug doesn't match an existing region (`wikidata_id=...` when a Q-ID was given). |
 | 401  | `invalid_token`                                             | Access token missing, expired, or revoked. |
 | 403  | `insufficient_scope` / permission denied                    | Token lacks the `import` scope, or the user is not a contributor. |
 | 404  | `Import slot not found or does not belong to you.`          | Slot expired, doesn't exist, or was created by a different user. |
