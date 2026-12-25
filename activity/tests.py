@@ -1,5 +1,6 @@
 from datetime import timedelta
 from unittest import mock
+import xml.etree.ElementTree as ET
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
@@ -747,3 +748,242 @@ class DistinctActorEventsTests(TestCase):
             [event for _type, event, _ts in response.context["activity_events"]],
             [busy_latest, second, third],
         )
+
+
+class ActivityRssFeedTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(
+            username="osm_42", first_name="Jane Mapper", password="test"
+        )
+        cls.other_user = User.objects.create_user(
+            username="osm_99", first_name="Other Mapper", password="test"
+        )
+
+        state_item, city_item, other_item, subj_item = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q1370", title="Virginia"),
+                WikidataItem(wikidata_id="Q43421", title="Richmond"),
+                WikidataItem(wikidata_id="Q65", title="Los Angeles"),
+                WikidataItem(
+                    wikidata_id="Q555123",
+                    title="City Hall",
+                    description="Historic municipal building",
+                ),
+            ]
+        )
+        cls.state = Region.objects.create(
+            short_name="Virginia",
+            long_name="Virginia",
+            slug="rss-virginia",
+            wikidata_item=state_item,
+            wikidata_coordinate_location=TEST_POINT,
+        )
+        cls.city = Region.objects.create(
+            short_name="Richmond",
+            long_name="Richmond, Virginia",
+            slug="rss-richmond",
+            wikidata_item=city_item,
+            wikidata_coordinate_location=TEST_POINT,
+        )
+        cls.other = Region.objects.create(
+            short_name="Los Angeles",
+            long_name="Los Angeles, California",
+            slug="rss-los-angeles",
+            wikidata_item=other_item,
+            wikidata_coordinate_location=TEST_POINT,
+        )
+        RegionAncestor.objects.create(region=cls.city, ancestor=state_item)
+
+        cls.city_source = Source.objects.create(
+            name="Richmond Archive",
+            slug="rss-richmond-archive",
+            url="https://example.com/rva",
+            description="",
+            region=cls.city,
+        )
+        cls.other_source = Source.objects.create(
+            name="LA Archive",
+            slug="rss-la-archive",
+            url="https://example.com/la",
+            description="",
+            region=cls.other,
+        )
+        cls.city_collection = Collection.objects.create(
+            source=cls.city_source,
+            name="Richmond Photos",
+            slug="rss-richmond-photos",
+            description="Historic Richmond views",
+        )
+        cls.other_collection = Collection.objects.create(
+            source=cls.other_source,
+            name="LA Photos",
+            slug="rss-la-photos",
+            description="Historic LA views",
+        )
+        cls.city_image = Image.objects.create(
+            collection=cls.city_collection,
+            title="Broad Street 1920",
+            permalink="https://example.com/rva.jpg",
+            original_date="1920",
+        )
+        cls.other_image = Image.objects.create(
+            collection=cls.other_collection,
+            title="Hollywood Blvd 1930",
+            permalink="https://example.com/la.jpg",
+            original_date="1930",
+        )
+        cls.subject = Subject.objects.create(
+            title="City Hall", slug="city-hall", wikidata_item=subj_item
+        )
+
+    def _parse_rss(self, response):
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(
+            response["Content-Type"], "application/rss+xml; charset=utf-8"
+        )
+        root = ET.fromstring(response.content)
+        self.assertEqual(root.tag, "rss")
+        return root.find("channel")
+
+    def _create_sample_events(self):
+        now = timezone.now()
+        georef_city = Georeference.objects.create(
+            image=self.city_image,
+            point=TEST_POINT,
+            georeferenced_by=self.user,
+        )
+        georef_other = Georeference.objects.create(
+            image=self.other_image,
+            point=TEST_POINT,
+            georeferenced_by=self.user,
+        )
+        Georeference.objects.filter(pk=georef_city.pk).update(
+            georeferenced_at=now - timedelta(minutes=10)
+        )
+        Georeference.objects.filter(pk=georef_other.pk).update(
+            georeferenced_at=now - timedelta(minutes=9)
+        )
+        group = GeoreferenceGroup.objects.create(
+            user=self.user,
+            started_at=now - timedelta(minutes=10),
+            ended_at=now - timedelta(minutes=9),
+            count=2,
+        )
+        GeoreferenceGroupMember.objects.create(
+            group=group,
+            georeference=georef_city,
+            added_at=now - timedelta(minutes=10),
+        )
+        GeoreferenceGroupMember.objects.create(
+            group=group,
+            georeference=georef_other,
+            added_at=now - timedelta(minutes=9),
+        )
+        Comment.objects.create(
+            image=self.city_image,
+            commented_by=self.user,
+            text="Great view of Broad Street!",
+        )
+        Comment.objects.create(
+            image=self.other_image,
+            commented_by=self.other_user,
+            text="Classic Hollywood scene!",
+        )
+        UserMilestone.objects.create(
+            user=self.user, count=50, reached_at=now - timedelta(minutes=5)
+        )
+        SitewideMilestone.objects.create(
+            count=1000, reached_at=now - timedelta(minutes=4)
+        )
+        SubjectIntroduction.objects.create(
+            subject=self.subject,
+            user=self.user,
+            image=self.city_image,
+            created_at=now - timedelta(minutes=3),
+        )
+        CollectionIntroduction.objects.create(
+            collection=self.city_collection,
+            created_at=now - timedelta(minutes=2),
+        )
+        CollectionIntroduction.objects.create(
+            collection=self.other_collection,
+            created_at=now - timedelta(minutes=1),
+        )
+
+    def test_sitewide_feed_includes_all_events_and_stable_guids(self):
+        self._create_sample_events()
+
+        first_resp = self.client.get(reverse("activity:site-feed"))
+        second_resp = self.client.get(reverse("activity:site-feed"))
+        channel = self._parse_rss(first_resp)
+        second_channel = self._parse_rss(second_resp)
+
+        self.assertEqual(channel.findtext("title"), "Yesterdays – Activity Feed")
+        items = channel.findall("item")
+        titles = [item.findtext("title") for item in items]
+        guids_first = [item.findtext("guid") for item in items]
+        guids_second = [item.findtext("guid") for item in second_channel.findall("item")]
+
+        self.assertIn("Jane Mapper georeferenced 2 images", titles)
+        self.assertIn("Jane Mapper commented on Broad Street 1920", titles)
+        self.assertIn("Other Mapper commented on Hollywood Blvd 1930", titles)
+        self.assertIn("Jane Mapper reached 50 georeferences!", titles)
+        self.assertIn("Yesterdays reached 1000 images georeferenced!", titles)
+        self.assertIn("Jane Mapper introduced a new subject: City Hall", titles)
+        self.assertIn("New collection: Richmond Photos", titles)
+        self.assertIn("New collection: LA Photos", titles)
+        self.assertEqual(guids_first, guids_second)
+        for item in items:
+            self.assertEqual(item.find("guid").get("isPermaLink"), "false")
+
+    def test_sitewide_feed_ignores_region_cookie(self):
+        self._create_sample_events()
+        self.client.cookies[REGION_COOKIE_NAME] = "Q43421"
+
+        channel = self._parse_rss(self.client.get(reverse("activity:site-feed")))
+        titles = [item.findtext("title") for item in channel.findall("item")]
+
+        self.assertIn("New collection: LA Photos", titles)
+        self.assertIn("New collection: Richmond Photos", titles)
+
+    def test_regional_feed_filters_by_region_and_descendants(self):
+        self._create_sample_events()
+
+        for region_key in ("Q43421", "Q43421-rss-richmond", "rss-richmond"):
+            with self.subTest(region_key=region_key):
+                resp = self.client.get(
+                    reverse("activity:region-feed", kwargs={"region_key": region_key})
+                )
+                channel = self._parse_rss(resp)
+                self.assertEqual(
+                    channel.findtext("title"),
+                    "Yesterdays – Activity in Richmond, Virginia",
+                )
+                self.assertTrue(channel.findtext("link").endswith("/activity/?region=Q43421"))
+                titles = [item.findtext("title") for item in channel.findall("item")]
+                self.assertIn("Jane Mapper georeferenced an image", titles)
+                self.assertIn("Jane Mapper commented on Broad Street 1920", titles)
+                self.assertIn("Jane Mapper reached 50 georeferences!", titles)
+                self.assertIn("New collection: Richmond Photos", titles)
+                self.assertNotIn("Other Mapper commented on Hollywood Blvd 1930", titles)
+                self.assertNotIn("New collection: LA Photos", titles)
+
+        # Parent region (Virginia) rolls up Richmond activity
+        state_resp = self.client.get(
+            reverse("activity:region-feed", kwargs={"region_key": "Q1370"})
+        )
+        state_channel = self._parse_rss(state_resp)
+        state_titles = [
+            item.findtext("title") for item in state_channel.findall("item")
+        ]
+        self.assertIn("New collection: Richmond Photos", state_titles)
+        self.assertNotIn("New collection: LA Photos", state_titles)
+
+    def test_regional_feed_404_for_unknown_region(self):
+        for bad_key in ("unknown-region", "Q99999999", "Q99999999-nowhere"):
+            with self.subTest(bad_key=bad_key):
+                resp = self.client.get(
+                    reverse("activity:region-feed", kwargs={"region_key": bad_key})
+                )
+                self.assertEqual(resp.status_code, 404)

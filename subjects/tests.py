@@ -5,6 +5,7 @@ import re
 from datetime import date, timedelta
 from pathlib import Path
 from unittest.mock import Mock, patch
+import xml.etree.ElementTree as ET
 
 import numpy as np
 import pyoxigraph
@@ -3076,3 +3077,110 @@ class SubjectsMapDataTests(TestCase):
     @override_settings(SUBJECT_MAP_MIN_ZOOM=10)
     def test_outline_tiles_are_empty_below_the_min_zoom(self):
         self.assertEqual(self._tile(*self.LANDMARK, z=9), b"")
+
+
+class SubjectActivityFeedTests(TestCase):
+    @classmethod
+    def setUpTestData(cls):
+        cls.source = Source.objects.create(
+            name="Public Archive",
+            slug="rss-subject-source",
+            url="https://example.com/archive",
+            description="",
+            public=True,
+        )
+        cls.public_collection = Collection.objects.create(
+            source=cls.source,
+            name="Public Collection",
+            slug="rss-public-collection",
+            public=True,
+        )
+        cls.private_collection = Collection.objects.create(
+            source=cls.source,
+            name="Private Collection",
+            slug="rss-private-collection",
+            public=False,
+        )
+        cls.parent_subject = _subject("Bridges", "bridges", "Q12280")
+        cls.child_subject = _subject("Mayo Bridge", "mayo-bridge", "Q6797501")
+        SubjectAncestor.objects.create(
+            subject=cls.child_subject,
+            ancestor=cls.parent_subject.wikidata_item,
+        )
+
+        cls.img_direct = Image.objects.create(
+            collection=cls.public_collection,
+            title="Direct Bridge Photo",
+            description="A bridge across the river.",
+            permalink="https://example.com/direct.jpg",
+            original_date="1910",
+        )
+        cls.img_child = Image.objects.create(
+            collection=cls.public_collection,
+            title="Mayo Bridge 1925",
+            description="Looking south across Mayo Bridge.",
+            permalink="https://example.com/child.jpg",
+            original_date="1925",
+        )
+        cls.img_private = Image.objects.create(
+            collection=cls.private_collection,
+            title="Unpublished Bridge Photo",
+            permalink="https://example.com/private.jpg",
+            original_date="1930",
+        )
+
+        now = timezone.now()
+        m1 = SubjectMapping.objects.create(
+            image=cls.img_direct, subject=cls.parent_subject
+        )
+        m2 = SubjectMapping.objects.create(
+            image=cls.img_child, subject=cls.child_subject
+        )
+        SubjectMapping.objects.create(
+            image=cls.img_private, subject=cls.parent_subject
+        )
+        SubjectMapping.objects.filter(pk=m1.pk).update(
+            created_at=now - timedelta(hours=2)
+        )
+        SubjectMapping.objects.filter(pk=m2.pk).update(
+            created_at=now - timedelta(hours=1)
+        )
+
+    def test_subject_feed_returns_rss_with_descendant_and_only_searchable_images(self):
+        url = reverse("subjects:subject_feed", kwargs={"qid": self.parent_subject})
+        first = self.client.get(url)
+        second = self.client.get(url)
+
+        self.assertEqual(first.status_code, 200)
+        self.assertEqual(first["Content-Type"], "application/rss+xml; charset=utf-8")
+
+        channel = ET.fromstring(first.content).find("channel")
+        second_channel = ET.fromstring(second.content).find("channel")
+        self.assertEqual(channel.findtext("title"), "Yesterdays – Bridges")
+
+        items = channel.findall("item")
+        titles = [item.findtext("title") for item in items]
+        self.assertEqual(titles, ["Mayo Bridge 1925", "Direct Bridge Photo"])
+        self.assertNotIn("Unpublished Bridge Photo", titles)
+
+        guids_first = [item.findtext("guid") for item in items]
+        guids_second = [
+            item.findtext("guid") for item in second_channel.findall("item")
+        ]
+        self.assertEqual(guids_first, guids_second)
+        for item in items:
+            self.assertEqual(item.find("guid").get("isPermaLink"), "false")
+
+    def test_legacy_slug_feed_redirects_permanently(self):
+        resp = self.client.get("/subjects/bridges/feed/")
+        self.assertEqual(resp.status_code, 301)
+        self.assertEqual(
+            resp["Location"],
+            reverse("subjects:subject_feed", kwargs={"qid": self.parent_subject}),
+        )
+
+    def test_subject_feed_404_for_missing_subject(self):
+        self.assertEqual(self.client.get("/subjects/Q99999999/feed/").status_code, 404)
+        self.assertEqual(
+            self.client.get("/subjects/nonexistent-subject/feed/").status_code, 404
+        )
