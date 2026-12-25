@@ -91,11 +91,8 @@
                             <td>{{ batch.expires_at|timeuntil }}</td>
                             <td class="text-end">
                                 <a href="{% url 'images:precollection_batch_review' batch.uuid %}" class="btn btn-sm btn-outline-secondary">View</a>
-                                <form method="post" action="{% url 'images:precollection_batch_release' batch.uuid %}" class="d-inline"
-                                      onsubmit="return confirm('Release this batch? Any decisions not yet submitted will be lost.');">
-                                    {% csrf_token %}
-                                    <button type="submit" class="btn btn-sm btn-outline-danger">Release</button>
-                                </form>
+                                <button type="button" class="btn btn-sm btn-outline-danger"
+                                        data-bs-toggle="modal" data-bs-target="#releaseBatchModal-{{ batch.uuid }}">Release</button>
                             </td>
                         </tr>
                         {% endfor %}
@@ -104,6 +101,33 @@
                 {% endif %}
             </div>
         </div>
+
+        {% for batch in row.batches %}
+        <div class="modal fade" id="releaseBatchModal-{{ batch.uuid }}" tabindex="-1" aria-labelledby="releaseBatchModalLabel-{{ batch.uuid }}" aria-hidden="true">
+            <div class="modal-dialog">
+                <div class="modal-content">
+                    <div class="modal-header">
+                        <h5 class="modal-title" id="releaseBatchModalLabel-{{ batch.uuid }}">Release batch?</h5>
+                        <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
+                    </div>
+                    <div class="modal-body">
+                        <p class="mb-0">
+                            Release the batch of {{ batch.image_count }} image{{ batch.image_count|pluralize }}
+                            from <strong>{{ pc.name }}</strong> reserved by {{ batch.reviewer.get_display_name }}?
+                            Any decisions not yet submitted will be lost.
+                        </p>
+                    </div>
+                    <div class="modal-footer">
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Cancel</button>
+                        <form method="post" action="{% url 'images:precollection_batch_release' batch.uuid %}" class="m-0">
+                            {% csrf_token %}
+                            <button type="submit" class="btn btn-danger">Release Batch</button>
+                        </form>
+                    </div>
+                </div>
+            </div>
+        </div>
+        {% endfor %}
         {% endwith %}
         {% empty %}
         <p class="text-muted">
