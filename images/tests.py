@@ -7337,6 +7337,34 @@ class PreCollectionReviewViewTests(StagedImportTestMixin, TestCase):
         self.assertContains(resp, "3 awaiting review")
         self.assertContains(resp, "1 uploading")
 
+    def listed_pre_collections(self):
+        self.client.force_login(self.reviewer)
+        resp = self.client.get(reverse("images:precollection_list"))
+        self.assertEqual(resp.status_code, 200)
+        return [row["pc"] for row in resp.context["rows"]]
+
+    def test_list_hides_pre_collections_with_nothing_left_to_review(self):
+        self.assertEqual(self.listed_pre_collections(), [])
+        self.stage(2, keep=True)
+        self.assertEqual(self.listed_pre_collections(), [])
+        self.stage(1)
+        self.assertEqual(self.listed_pre_collections(), [self.pc])
+
+    def test_list_keeps_fully_reserved_pre_collections(self):
+        self.stage(2)
+        importing.reserve_batch(self.pc, self.other_reviewer, 2)
+        self.assertEqual(self.listed_pre_collections(), [self.pc])
+
+    def test_list_keeps_pre_collections_still_uploading(self):
+        self.stage(1, status=PreImage.STATUS_UPLOADING)
+        self.assertEqual(self.listed_pre_collections(), [self.pc])
+
+    def test_list_shows_import_errors_of_hidden_pre_collections(self):
+        self.stage(1, keep=True, promotion_error="copy failed")
+        self.assertEqual(self.listed_pre_collections(), [])
+        resp = self.client.get(reverse("images:precollection_list"))
+        self.assertContains(resp, "copy failed")
+
     def test_reserve_review_and_submit(self):
         rows = self.stage(2)
         self.client.force_login(self.reviewer)

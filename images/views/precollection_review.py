@@ -23,13 +23,19 @@ DECISION_VALUES = {"keep": True, "discard": False}
 
 @staff_member_required
 def precollection_list(request):
-    """Every PreCollection's queue, with reservation and promotion status."""
+    """Queues with images left to review, with reservation and promotion status.
+
+    Images still uploading count as left to review, so a queue is hidden only
+    once every staged image has been decided.
+    """
     pre_collections = list(
         importing.annotate_queue_counts(
             PreCollection.objects.select_related(
                 "target_collection", "target_collection__source", "created_by"
             )
-        ).order_by("-created_at")
+        )
+        .filter(Q(undecided_count__gt=0) | Q(uploading_count__gt=0))
+        .order_by("-created_at")
     )
 
     active_batches = list(
