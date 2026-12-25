@@ -7,6 +7,7 @@ import type {
   CircleLayerSpecification,
   ExpressionSpecification,
   FilterSpecification,
+  HeatmapLayerSpecification,
   SymbolLayerSpecification,
 } from "maplibre-gl";
 import { DIRECTION_SPRITE_ID } from "./layer_ids";
@@ -47,6 +48,14 @@ export interface ImagePointLayerOptions {
   minzoom?: number;
 }
 
+// Tiles up to settings.MAP_TILE_CLUSTER_MAX_ZOOM hold clusters (one feature
+// per tile-grid cell and fuzzy dates, counted in `n`) rather than images, so
+// only the heatmap may read them; the detail circles start a zoom above.
+const DETAIL_CIRCLE_MIN_ZOOM = Math.max(
+  8,
+  (window.MAP_TILE_CLUSTER_MAX_ZOOM ?? 8) + 1,
+);
+
 function circleFilter(
   extraFilter: ExpressionSpecification | null,
 ): FilterSpecification {
@@ -65,23 +74,35 @@ function directionFilter(
 // interface can re-apply them via setPaintProperty when its display mode
 // changes, without recreating the layers.
 
-function heatmapOpacityRamp(opacity: number): ExpressionSpecification {
-  return ["interpolate", ["exponential", 5], ["zoom"], 14, opacity, 17, 0];
+// "#rrggbb" or "#rgb" → "rgba(r,g,b,alpha)". The heatmap ramp needs the marker
+// color at several alphas, which a hex string can't express. Colors come from
+// Bootstrap's --bs-* properties (always hex); anything else is passed through
+// unchanged, so it renders opaque rather than failing.
+function withAlpha(color: string, alpha: number): string {
+  const hex = color.replace(/^#/, "");
+  const full =
+    hex.length === 3 ? [...hex].map((c) => c + c).join("") : hex;
+  if (!/^[0-9a-f]{6}$/i.test(full)) return color;
+  const [r, g, b] = [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16));
+  return `rgba(${r},${g},${b},${alpha})`;
 }
 
 export function detailOpacityRamp(opacity: number): ExpressionSpecification {
-  return ["interpolate", ["exponential", 1.5], ["zoom"], 7, 0, 10, opacity];
+  return ["interpolate", ["linear"], ["zoom"], 9, 0, 11, opacity];
 }
 
 export function detailColorRamp(color: string): ExpressionSpecification {
   return ["interpolate", ["linear"], ["zoom"], 14, "#fff", 15, color];
 }
 
-/** Blurred background circles: a heatmap effect that fades out at high zoom. */
-export function heatmapCircleLayer(
+/**
+ * Density heatmap drawn under the detail circles. The color ramp tops out at
+ * half opacity, so the base map stays legible beneath dense areas.
+ */
+export function heatmapLayer(
   id: string,
   options: ImagePointLayerOptions,
-): CircleLayerSpecification {
+): HeatmapLayerSpecification {
   const {
     source,
     sourceLayer,
@@ -92,27 +113,28 @@ export function heatmapCircleLayer(
   } = options;
   return {
     id,
-    type: "circle",
+    type: "heatmap",
     source,
     ...sourceLayerSpec(sourceLayer),
     filter: circleFilter(extraFilter),
-    maxzoom: 17,
     layout: { visibility },
     paint: {
-      "circle-blur": ["interpolate", ["linear"], ["zoom"], 14.5, 1.5, 16, 3],
-      "circle-opacity": heatmapOpacityRamp(opacity),
-      "circle-radius": [
+      // Weight per image: a cluster of n images counts n times, which the
+      // heatmap's additive density makes identical to drawing each image.
+      "heatmap-weight": ["*", 0.35, ["coalesce", ["get", "n"], 1]],
+      "heatmap-radius": ["interpolate", ["linear"], ["zoom"], 4, 6, 10, 20],
+      "heatmap-color": [
         "interpolate",
-        ["exponential", 2],
-        ["zoom"],
-        10,
-        25,
-        20,
-        100,
+        ["exponential", 0.05],
+        ["heatmap-density"],
+        0,
+        withAlpha(color, 0),
+        0.05,
+        withAlpha(color, 0.4),
+        0.5,
+        withAlpha(color, 0.5),
       ],
-      "circle-color": color,
-      "circle-pitch-alignment": "map",
-      "circle-pitch-scale": "map",
+      "heatmap-opacity": opacity,
     },
   };
 }
@@ -129,7 +151,7 @@ export function detailCircleLayer(
     opacity = 1,
     extraFilter = null,
     visibility = "visible",
-    minzoom = 7,
+    minzoom = DETAIL_CIRCLE_MIN_ZOOM,
   } = options;
   return {
     id,
@@ -165,7 +187,7 @@ export function detailCircleLayer(
       ],
       "circle-color": detailColorRamp(color),
       "circle-stroke-color": "#fff",
-      "circle-stroke-opacity": opacity,
+      "circle-stroke-opacity": detailOpacityRamp(opacity),
       "circle-stroke-width": [
         "interpolate",
         ["linear"],

@@ -461,6 +461,7 @@ Example response (201 Created):
 | 403  | `insufficient_scope` / permission denied                    | Token lacks the `import` scope, or the user is not a contributor. |
 | 404  | `Import slot not found or does not belong to you.`          | Slot expired, doesn't exist, or was created by a different user. |
 | 409  | `Image has not been uploaded to S3 yet.`                    | No object at the slot's storage key — Step 2 hasn't completed. |
+| 409  | `New images for this collection are reviewed first. ...` (`code: review_required`, with `pre_collection_id`) | The collection has a precollection, so new images must be staged there for review. |
 
 ### Cancel a pending import
 

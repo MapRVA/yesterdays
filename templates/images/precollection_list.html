@@ -1,0 +1,116 @@
+{% extends 'base.html' %}
+
+{% block title %}Precollection Review – Yesterdays{% endblock %}
+
+{% block content %}
+<div class="row">
+    <div class="col-12">
+        <h1 class="mb-2">Precollection Review</h1>
+        <p class="text-muted">
+            Images staged through the import API wait here for review. Reserve a batch,
+            mark every image keep or discard, and submit.
+        </p>
+
+        {% if errors %}
+        <div class="alert alert-danger">
+            <h2 class="h6">Import errors</h2>
+            <p class="small mb-2">
+                These kept images could not be imported, and hold up everything queued after
+                them. Imports are retried every few minutes.
+            </p>
+            <ul class="small mb-0">
+                {% for image in errors %}
+                <li>
+                    <a href="{{ image.get_absolute_url }}">{{ image.title|default:image.uuid }}</a>
+                    ({{ image.pre_collection.name }}, {{ image.promotion_attempts }} attempt{{ image.promotion_attempts|pluralize }}):
+                    <code>{{ image.promotion_error|truncatechars:200 }}</code>
+                </li>
+                {% endfor %}
+            </ul>
+        </div>
+        {% endif %}
+
+        {% for row in rows %}
+        {% with pc=row.pc %}
+        <div class="card mb-3" id="precollection-{{ pc.id }}">
+            <div class="card-body">
+                <div class="d-flex flex-wrap justify-content-between gap-3">
+                    <div>
+                        <h2 class="h5 mb-1">{{ pc.name }}</h2>
+                        <div class="small text-muted mb-2">
+                            Into <a href="{{ pc.target_collection.get_absolute_url }}">{{ pc.target_collection.source.name }} – {{ pc.target_collection.name }}</a>
+                            {% if pc.created_by %}· created by {{ pc.created_by.get_display_name }}{% endif %}
+                            · {{ pc.created_at|date:"M j, Y" }}
+                        </div>
+                        {% if pc.description %}<p class="small mb-2">{{ pc.description }}</p>{% endif %}
+                        <div class="d-flex flex-wrap gap-2 small">
+                            <span class="badge text-bg-primary">{{ pc.awaiting_review_count }} awaiting review</span>
+                            <span class="badge text-bg-secondary">{{ pc.reserved_count }} reserved</span>
+                            <span class="badge text-bg-success">{{ pc.queued_count }} queued for import</span>
+                            {% if pc.uploading_count %}<span class="badge text-bg-light border">{{ pc.uploading_count }} uploading</span>{% endif %}
+                            {% if pc.error_count %}<span class="badge text-bg-danger">{{ pc.error_count }} error{{ pc.error_count|pluralize }}</span>{% endif %}
+                        </div>
+                        {% if pc.queued_count and row.waiting_on %}
+                        <div class="small text-muted mt-2">
+                            <i class="fas fa-hourglass-half me-1"></i>
+                            Queued images wait on {{ row.waiting_on }} earlier image{{ row.waiting_on|pluralize }} still being uploaded or reviewed.
+                        </div>
+                        {% endif %}
+                    </div>
+
+                    <div class="text-md-end">
+                        {% if row.my_batch %}
+                        <a href="{% url 'images:precollection_batch_review' row.my_batch.uuid %}" class="btn btn-primary">
+                            Resume my batch
+                        </a>
+                        {% elif pc.awaiting_review_count %}
+                        <form method="post" action="{% url 'images:precollection_reserve' pc.id %}" class="d-flex gap-2 align-items-center">
+                            {% csrf_token %}
+                            <label class="small text-muted text-nowrap" for="size-{{ pc.id }}">Batch size</label>
+                            <input type="number" class="form-control form-control-sm" style="width: 6rem;"
+                                   id="size-{{ pc.id }}" name="size" min="1" max="{{ max_batch_size }}"
+                                   value="{{ default_batch_size }}">
+                            <button type="submit" class="btn btn-primary btn-sm text-nowrap">Reserve</button>
+                        </form>
+                        {% else %}
+                        <span class="text-muted small">Nothing to review</span>
+                        {% endif %}
+                    </div>
+                </div>
+
+                {% if row.batches %}
+                <table class="table table-sm small mt-3 mb-0">
+                    <thead>
+                        <tr><th>Reserved by</th><th>Images</th><th>Expires</th><th></th></tr>
+                    </thead>
+                    <tbody>
+                        {% for batch in row.batches %}
+                        <tr>
+                            <td>{{ batch.reviewer.get_display_name }}</td>
+                            <td>{{ batch.image_count }}</td>
+                            <td>{{ batch.expires_at|timeuntil }}</td>
+                            <td class="text-end">
+                                <a href="{% url 'images:precollection_batch_review' batch.uuid %}" class="btn btn-sm btn-outline-secondary">View</a>
+                                <form method="post" action="{% url 'images:precollection_batch_release' batch.uuid %}" class="d-inline"
+                                      onsubmit="return confirm('Release this batch? Any decisions not yet submitted will be lost.');">
+                                    {% csrf_token %}
+                                    <button type="submit" class="btn btn-sm btn-outline-danger">Release</button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% endif %}
+            </div>
+        </div>
+        {% endwith %}
+        {% empty %}
+        <p class="text-muted">
+            No pre-collections yet. Create one through the API at
+            <code>POST /api/v2/pre-collections/</code>, then stage images into it.
+        </p>
+        {% endfor %}
+    </div>
+</div>
+{% endblock %}

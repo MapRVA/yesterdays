@@ -195,6 +195,7 @@ MIDDLEWARE = [
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
+    "regions.middleware.SelectRegionMiddleware",
 ]
 
 if PROMETHEUS_ENABLED:
@@ -264,6 +265,28 @@ CACHES = {
 # in the browser. Tile responses are cached by browsers and configured CDNs.
 MAP_LAYER_TILE_MAX_ZOOM = 9
 MAP_LAYER_TILE_CACHE_SECONDS = int(os.getenv("MAP_LAYER_TILE_CACHE_SECONDS", "3600"))
+
+# Image-point tiles below this zoom carry only what the client filters and
+# styles on (id, fuzzy dates, scale, direction); popup details (thumbnail,
+# display date, ...) are added from this zoom on, and fetched on demand below it.
+MAP_TILE_DETAIL_MIN_ZOOM = int(os.getenv("MAP_TILE_DETAIL_MIN_ZOOM", "12"))
+
+# Image-point tiles up to this zoom merge images sharing a tile-grid cell and
+# fuzzy dates into one feature with a count, which only the heatmap draws: the
+# detail circles start one zoom above (and are transparent until z9), and
+# clients needing each image request `points=1`. Negative disables clustering.
+MAP_TILE_CLUSTER_MAX_ZOOM = int(os.getenv("MAP_TILE_CLUSTER_MAX_ZOOM", "8"))
+
+# Earliest year on the map's date-range slider: the oldest surviving
+# photograph, Niépce's View from the Window at Le Gras (June–July 1827). The
+# slider runs to the current year, taken in the browser. Both ends are
+# open-ended, so images dated outside the range still match a filter that
+# reaches that end.
+TIME_SLIDER_MIN_YEAR = 1827
+
+# The year a date-filtered base layer (OpenHistoricalMap) starts at, clamped
+# into the time slider's selected range.
+MAP_DATE_DEFAULT_YEAR = 1900
 
 # Read database password from mounted secret if available
 db_password_file = os.getenv("DB_PASSWORD_FILE", "/etc/georef-db/password")
@@ -387,8 +410,17 @@ CELERY_TASK_ROUTES = {
     "images.tasks.generate_iiif_tiles": {"queue": "background"},
     "images.tasks.cleanup_old_image_assets": {"queue": "background"},
     "images.tasks.cleanup_stale_import_slots": {"queue": "background"},
+    # Staged (PreCollection) imports: review thumbnails, ordered promotion
+    # into the target collection, and cleanup of the pre/ staging prefix
+    "images.tasks.generate_pre_image_thumbnail": {"queue": "background"},
+    "images.tasks.promote_staged_images": {"queue": "background"},
+    "images.tasks.promote_staged_images_sweep": {"queue": "background"},
+    "images.tasks.delete_r2_keys": {"queue": "background"},
+    "images.tasks.cleanup_stale_pre_image_slots": {"queue": "background"},
+    "images.tasks.cleanup_orphaned_pre_assets": {"queue": "background"},
     "images.tasks.reconcile_collection_stats": {"queue": "background"},
     "images.tasks.reconcile_collection_region_stats": {"queue": "background"},
+    "images.tasks.reconcile_collection_contributor_stats": {"queue": "background"},
     "images.tasks.refresh_collection_embedding_stats": {"queue": "background"},
     "images.tasks.refresh_next_collection_embedding_stats": {"queue": "background"},
     "images.tasks.generate_embeddings_batch": {"queue": "background"},
@@ -458,6 +490,21 @@ CELERY_BEAT_SCHEDULE = {
         "task": "images.tasks.cleanup_stale_import_slots",
         "schedule": 3600.0,  # every hour
     },
+    "cleanup-stale-pre-image-slots": {
+        "task": "images.tasks.cleanup_stale_pre_image_slots",
+        "schedule": 3600.0,  # every hour
+    },
+    "promote-staged-images-sweep": {
+        # Backstop for the promotion queued on each review submit: picks up
+        # anything a worker restart or a failed copy left waiting
+        "task": "images.tasks.promote_staged_images_sweep",
+        "schedule": 600.0,
+        "options": {"expires": 595},
+    },
+    "cleanup-orphaned-pre-assets": {
+        "task": "images.tasks.cleanup_orphaned_pre_assets",
+        "schedule": crontab(hour=4, minute=15),
+    },
     "reconcile-collection-stats": {
         "task": "images.tasks.reconcile_collection_stats",
         "schedule": 3600.0,  # every hour; signals keep stats current in real time
@@ -468,6 +515,11 @@ CELERY_BEAT_SCHEDULE = {
         # the two heaviest full-table aggregates don't both fire off the same
         # beat-startup instant
         "schedule": crontab(minute=30),
+    },
+    "reconcile-collection-contributor-stats": {
+        "task": "images.tasks.reconcile_collection_contributor_stats",
+        # Hourly, offset from the two reconciles above
+        "schedule": crontab(minute=45),
     },
     "refresh-next-collection-embedding-stats": {
         "task": "images.tasks.refresh_next_collection_embedding_stats",
@@ -515,9 +567,10 @@ MEMGRAPH_TIMEOUT = int(os.getenv("MEMGRAPH_TIMEOUT", "60"))
 
 # How long the subjects-map info panel's JSON responses may be cached.
 SUBJECT_MAP_INFO_CACHE_SECONDS = int(os.getenv("SUBJECT_MAP_INFO_CACHE_SECONDS", "300"))
-# Below this zoom the subjects map requests no OSM element tiles: outlines
-# aren't legible there, and a low-zoom tile would sweep the whole table.
-SUBJECT_MAP_MIN_ZOOM = int(os.getenv("SUBJECT_MAP_MIN_ZOOM", "6"))
+# Below this zoom the subjects map requests no OSM element tiles (outlines
+# aren't legible there, and a low-zoom tile would sweep the whole table) and
+# shows each subject as a single, clustered point instead.
+SUBJECT_MAP_MIN_ZOOM = int(os.getenv("SUBJECT_MAP_MIN_ZOOM", "10"))
 # Edge-cache lifetime for OSM element tiles; browsers always revalidate.
 SUBJECT_MAP_TILE_CACHE_SECONDS = int(os.getenv("SUBJECT_MAP_TILE_CACHE_SECONDS", "300"))
 
@@ -662,6 +715,29 @@ ALBUM_DESCRIPTION_MAX_LENGTH = int(os.getenv("ALBUM_DESCRIPTION_MAX_LENGTH", "10
 
 # Maximum number of image IDs accepted by a single bulk request.
 BULK_MAX_IMAGE_IDS = int(os.getenv("BULK_MAX_IMAGE_IDS", "500"))
+
+# PreCollection review: staged imports are reviewed by staff in reserved
+# batches, then promoted into their target collection in import order.
+# Default and maximum images per reserved review batch.
+PRECOLLECTION_BATCH_SIZE = int(os.getenv("PRECOLLECTION_BATCH_SIZE", "100"))
+PRECOLLECTION_BATCH_MAX = int(os.getenv("PRECOLLECTION_BATCH_MAX", "500"))
+# How long a reservation holds its images before others may take them.
+PRECOLLECTION_RESERVATION_HOURS = int(
+    os.getenv("PRECOLLECTION_RESERVATION_HOURS", "24")
+)
+# Images per promote_staged_images run, and how long one run may spend before
+# handing the rest to its successor (well inside CELERY_TASK_SOFT_TIME_LIMIT).
+PRECOLLECTION_PROMOTE_CHUNK = int(os.getenv("PRECOLLECTION_PROMOTE_CHUNK", "25"))
+PRECOLLECTION_PROMOTE_TIME_BUDGET = int(
+    os.getenv("PRECOLLECTION_PROMOTE_TIME_BUDGET", "60")
+)
+# Upload slots per allocation request, and items per staged commit request.
+PRECOLLECTION_UPLOAD_MAX_SLOTS = int(
+    os.getenv("PRECOLLECTION_UPLOAD_MAX_SLOTS", "100")
+)
+# An upload slot still awaiting its file or metadata after this long is
+# deleted, so it stops holding up the promotion queue behind it.
+PRECOLLECTION_UPLOAD_TTL_HOURS = int(os.getenv("PRECOLLECTION_UPLOAD_TTL_HOURS", "24"))
 
 # Polygon georeference geometry limits, checked structurally on the GeoJSON
 # before any GEOS parsing or database work happens.

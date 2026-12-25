@@ -89,6 +89,12 @@
     </div>
     {% endif %}
 
+    {% if region_fallback %}
+        <div class="alert alert-info mb-4" role="status">
+            There are no more images to georeference in {{ current_region.long_name }} for your current selection. Showing an image from elsewhere.
+        </div>
+    {% endif %}
+
     {% if current_image %}
         <!-- Already Georeferenced Alert -->
         {% if current_image.georeferences.exists %}
@@ -186,6 +192,7 @@
                             </div>
                         {% endif %}
 
+                        {% if current_image.original_url %}
                         <div class="col-lg-4 col-md-4 col-sm-6">
                             <div class="d-flex">
                                 <dt class="text-muted small me-2">Original URL:</dt>
@@ -196,6 +203,7 @@
                                 </dd>
                             </div>
                         </div>
+                        {% endif %}
 
                         <div class="col-lg-4 col-md-4 col-sm-6">
                             <div class="d-flex">
@@ -505,7 +513,7 @@
             isGeoreferenced: {{ current_image.georeferences.exists|yesno:"true,false" }},
             title: "{{ current_image.title|default:"null"|escapejs }}",
             permalink: "{{ current_image.display_permalink }}",
-            originalUrl: "{{ current_image.original_url }}",
+            originalUrl: "{{ current_image.original_url|default:''|escapejs }}",
             description: "{{ current_image.description|default:"null"|escapejs }}",
             dateDisplay: "{{ current_image.date_display }}",
             difficulty: "{{ current_image.difficulty|default:"null"|safe }}",
@@ -525,9 +533,6 @@
         isAuthenticated: {{ request.user.is_authenticated|yesno:"true,false" }},
         difficultyFilters: {{ difficulty_filters_json|safe }},
         remainingCount: {{ remaining_count|default:0 }},
-        defaultMapLat: {{ default_map_center.1|floatformat:6 }},
-        defaultMapLng: {{ default_map_center.0|floatformat:6 }},
-        defaultMapZoom: {{ default_map_zoom }},
         urls: {
             georeferenceImage: {% if current_image %}"{% url 'images:georeference_image' current_image.id %}"{% else %}null{% endif %},
             skipImage: {% if current_image %}"{% url 'images:skip_image' current_image.id %}"{% else %}null{% endif %},

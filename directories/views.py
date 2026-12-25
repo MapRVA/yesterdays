@@ -270,7 +270,9 @@ def entry_validate(request, entry_uuid=None):
             "page": page,
             "directory": page.directory,
             "iiif_info_url": iiif_info_url,
-            "timeline_json": json.dumps(timeline_json_data),
+            # Emitted with |json_script, never json.dumps + |safe: comment
+            # text is user-supplied and "</script>" would end the script block.
+            "timeline": timeline_json_data,
             "already_approved": already_approved,
         },
     )

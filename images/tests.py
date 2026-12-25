@@ -1,5 +1,7 @@
 import datetime
+import importlib
 import json
+import math
 import re
 import tempfile
 import threading
@@ -9,6 +11,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import mapbox_vector_tile
 import numpy as np
 import requests
 from django.conf import settings
@@ -31,6 +34,7 @@ from django.test import (
     TransactionTestCase,
     override_settings,
 )
+from django.test.utils import CaptureQueriesContext
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.text import slugify
@@ -40,13 +44,16 @@ from prometheus_client import REGISTRY
 from images.management.commands.detect_addresses import (
     Command as DetectAddressesCommand,
 )
-from images import clip_client, policies
+from images import clip_client, importing, policies
 from images.admin import SiteSettingsAdminForm
+from images.contributors import get_top_georeferencers
 from images.models import (
     AerialGeoreference,
+    AerialGeoreferenceValidation,
     Album,
     AlbumImage,
     Collection,
+    CollectionContributorStats,
     CollectionRegionStats,
     CollectionStats,
     Comment,
@@ -54,19 +61,29 @@ from images.models import (
     GeoreferenceValidation,
     Image,
     ImageOfTheDay,
+    PreCollection,
+    PreImage,
+    RejectedPreImage,
+    ReviewBatch,
     SiteSettings,
     Source,
     SubjectMapping,
+    TileVersion,
 )
 from images.tasks import (
+    cleanup_orphaned_pre_assets,
+    cleanup_stale_pre_image_slots,
     embed_image_url,
     generate_embeddings_batch,
     process_image,
+    promote_staged_images_sweep,
+    reconcile_collection_contributor_stats,
     reconcile_collection_region_stats,
     reconcile_collection_stats,
 )
 from images.utils import compass_label, get_confidence_breakdown, get_overall_stats
-from regions.context_processors import REGION_COOKIE_NAME
+from osm_auth.models import UserProfile
+from regions.context_processors import REGION_COOKIE_NAME, REGION_MAP_ZOOM
 from regions.models import Region, RegionAncestor
 from regions.tests import make_region
 from subjects.models import Subject, WikidataItem
@@ -75,6 +92,12 @@ from subjects.models import Subject, WikidataItem
 class RegionsMigrationTests(TransactionTestCase):
     migrate_from = ("images", "0063_duplicateimagepair_uuid")
     migrate_to = ("images", "0064_regions")
+
+    def tearDown(self):
+        # Put the schema back at the latest migrations, or every
+        # TransactionTestCase after this one runs against the 0064 tables.
+        executor = MigrationExecutor(connection)
+        executor.migrate(executor.loader.graph.leaf_nodes())
 
     def test_legacy_content_is_backfilled(self):
         executor = MigrationExecutor(connection)
@@ -849,7 +872,8 @@ class FeaturedQueueNavbarAlertTests(TestCase):
 
 
 class GeoreferenceRegionQueueTests(TestCase):
-    """The navbar region scopes only the default contribution queue."""
+    """The navbar region scopes every contribution queue except albums,
+    until it has nothing left for the current selection."""
 
     @classmethod
     def setUpTestData(cls):
@@ -977,10 +1001,17 @@ class GeoreferenceRegionQueueTests(TestCase):
     def setUp(self):
         self.client.cookies[REGION_COOKIE_NAME] = self.region.slug
 
-    def assertOutsideQueue(self, params):
+    FALLBACK = "There are no more images to georeference in Virginia"
+
+    def assertOutsideQueue(self, params, fallback=True):
         response = self.client.get(self.url, params)
         self.assertEqual(response.context["current_image"], self.outside_image)
         self.assertEqual(response.context["remaining_count"], 1)
+        self.assertEqual(response.context["region_fallback"], fallback)
+        if fallback:
+            self.assertContains(response, self.FALLBACK)
+        else:
+            self.assertNotContains(response, self.FALLBACK)
 
     def test_default_queue_uses_effective_region_and_descendants(self):
         response = self.client.get(self.url)
@@ -1000,11 +1031,12 @@ class GeoreferenceRegionQueueTests(TestCase):
     def test_explicit_image_overrides_region_preference(self):
         response = self.client.get(self.url, {"image": self.outside_image.id})
         self.assertEqual(response.context["current_image"], self.outside_image)
+        self.assertFalse(response.context["region_fallback"])
 
-    def test_explicit_source_overrides_region_preference(self):
+    def test_source_without_regional_images_falls_back(self):
         self.assertOutsideQueue({"source": self.outside_source.slug})
 
-    def test_explicit_collection_overrides_region_preference(self):
+    def test_collection_without_regional_images_falls_back(self):
         self.assertOutsideQueue(
             {
                 "source": self.outside_source.slug,
@@ -1013,14 +1045,125 @@ class GeoreferenceRegionQueueTests(TestCase):
         )
 
     def test_explicit_album_overrides_region_preference(self):
-        self.assertOutsideQueue({"album": self.album.id})
+        self.album.images.add(self.source_inherited)
+        response = self.client.get(self.url, {"album": self.album.id})
+        self.assertEqual(response.context["remaining_count"], 2)
+        self.assertFalse(response.context["region_fallback"])
 
-    def test_explicit_subject_overrides_region_preference(self):
+    def test_subject_without_regional_images_falls_back(self):
         self.assertOutsideQueue({"subject": "Q100000"})
+
+    def test_source_and_subject_queues_stay_in_the_region(self):
+        regional = Image.objects.create(
+            collection=self.outside_collection,
+            title="Regional",
+            permalink="https://img.example.com/regional.jpg",
+            region=self.child_region,
+        )
+        SubjectMapping.objects.create(image=regional, subject=self.subject)
+        for params in ({"source": self.outside_source.slug}, {"subject": "Q100000"}):
+            with self.subTest(params=params):
+                response = self.client.get(self.url, params)
+                self.assertEqual(response.context["current_image"], regional)
+                self.assertEqual(response.context["remaining_count"], 1)
+                self.assertFalse(response.context["region_fallback"])
+
+        # Once the region's share is done, the rest of the source follows.
+        Georeference.objects.create(
+            image=regional, point=Point(-77.43, 37.54), confidence="high"
+        )
+        self.assertOutsideQueue({"source": self.outside_source.slug})
+        self.assertOutsideQueue({"subject": "Q100000"})
+
+    def test_default_queue_falls_back_when_the_region_is_done(self):
+        Image.objects.exclude(pk=self.outside_image.pk).update(will_not_georef=True)
+        self.assertOutsideQueue({})
+
+    def test_map_and_search_use_the_images_region(self):
+        self.outside_region.wikidata_coordinate_location = Point(-76.2, 36.9, srid=4326)
+        self.outside_region.save()
+        aerial = Image.objects.create(
+            collection=self.outside_collection,
+            title="Outside aerial",
+            permalink="https://img.example.com/outside-aerial.jpg",
+            aerial=True,
+        )
+        self.client.force_login(self.owner)
+        cases = {
+            "fallback": (self.url, {"source": self.outside_source.slug}),
+            "direct link": (self.url, {"image": self.outside_image.id}),
+            "album": (self.url, {"album": self.album.id}),
+            "aerial": (
+                reverse("images:aerial_georeference_interface", args=[aerial.id]),
+                {},
+            ),
+        }
+        for name, (url, params) in cases.items():
+            with self.subTest(name):
+                response = self.client.get(url, params)
+                self.assertEqual(response.context["region_map_center"], [-76.2, 36.9])
+                self.assertEqual(response.context["current_region"], self.region)
+
+    def test_map_shows_the_world_for_an_image_without_a_region(self):
+        Source.objects.filter(pk=self.outside_source.pk).update(region=None)
+        response = self.client.get(self.url, {"image": self.outside_image.id})
+        self.assertIsNone(response.context["region_map_center"])
+        self.assertIsNone(response.context["region_search_bbox"])
+
+    def test_no_fallback_notice_when_nothing_is_left_anywhere(self):
+        Image.objects.update(will_not_georef=True)
+        response = self.client.get(self.url)
+        self.assertIsNone(response.context["current_image"])
+        self.assertContains(response, "Great Work!")
+        self.assertNotContains(response, self.FALLBACK)
 
     def test_subject_queue_does_not_accept_slugs(self):
         response = self.client.get(self.url, {"subject": self.subject.slug})
         self.assertEqual(response.status_code, 404)
+
+    def test_map_view_comes_from_the_region_not_a_site_default(self):
+        # The selected region has no bounds: the map opens on its
+        # centerpoint at the region zoom, and the search is unbounded.
+        response = self.client.get(self.url)
+        self.assertContains(response, f"window.REGION_MAP_ZOOM = {REGION_MAP_ZOOM};")
+        self.assertContains(response, "window.SEARCH_BBOX = null;")
+        self.assertNotContains(response, "defaultMap")
+        self.assertNotContains(response, "window.DEFAULT_")
+
+    def test_image_detail_links_region_to_its_homepage(self):
+        home = reverse("home")
+        cases = [
+            (self.image_override, "Q43421", None),
+            (self.collection_override, "Q1370", "(inherited from collection)"),
+            (self.outside_image, "Q49231", "(inherited from source)"),
+        ]
+        for image, qid, note in cases:
+            with self.subTest(image=image.title):
+                response = self.client.get(
+                    reverse("images:image_detail", args=[image.id])
+                )
+                self.assertContains(response, f'href="{home}?region={qid}"')
+                if note:
+                    self.assertContains(response, note)
+                else:
+                    self.assertNotContains(response, "(inherited from")
+
+    def test_region_param_selects_the_region_for_the_queue(self):
+        response = self.client.get(
+            self.url, {"region": "Q49231", "difficulty": "easy"}, follow=True
+        )
+        self.assertRedirects(response, f"{self.url}?difficulty=easy")
+        self.assertEqual(response.context["current_region"], self.outside_region)
+        self.assertEqual(response.context["current_image"], self.outside_image)
+        self.assertFalse(response.context["region_fallback"])
+
+    def test_image_detail_has_no_site_default_map_config(self):
+        response = self.client.get(
+            reverse("images:image_detail", args=[self.outside_image.id])
+        )
+        self.assertEqual(response.status_code, 200)
+        self.assertNotContains(response, "defaultMap")
+        self.assertNotContains(response, "window.DEFAULT_")
 
 
 class StatsEventsMixin:
@@ -1511,6 +1654,10 @@ class CollectionRegionStatsTests(StatsEventsMixin, TestCase):
             patch(
                 "images.signals.reconcile_collection_region_stats.delay"
             ) as reconcile,
+            patch(
+                "images.signals.reconcile_collection_contributor_stats.delay"
+            ) as reconcile_contributors,
+            patch("subjects.tasks.hydrate_wikidata_item.delay"),
             self.captureOnCommitCallbacks(execute=True),
         ):
             item = WikidataItem.objects.create(wikidata_id="Q49231", title="Norfolk")
@@ -1521,6 +1668,7 @@ class CollectionRegionStatsTests(StatsEventsMixin, TestCase):
                 wikidata_item=item,
             )
         reconcile.assert_called_once()
+        reconcile_contributors.assert_called_once()
 
     # -- self-healing ------------------------------------------------------
 
@@ -1651,7 +1799,7 @@ class SourceDetailRegionOrderingTests(StatsEventsMixin, TestCase):
             response.context["top_rated_image"].pk,
             Image.objects.in_region(self.region).values_list("pk", flat=True),
         )
-        self.assertContains(response, "&region=Q43421")
+        self.assertNotContains(response, "&region=")
         self.assertNotContains(response, "Showing 2 of 2 collections")
 
     def test_source_falls_back_when_no_public_collection_matches(self):
@@ -1779,7 +1927,7 @@ class CollectionDetailRegionFilterTests(TestCase):
         self.assertEqual(response.context["pending_images"], 2)
         self.assertIn(response.context["top_rated_image"].pk, expected)
         self.assertFalse(response.context["region_fallback"])
-        self.assertContains(response, "&amp;region=Q1370")
+        self.assertNotIn("region=", response.context["georeference_url"])
         self.assertContains(response, "Showing 2 of 3 images in Virginia")
 
     def test_city_does_not_include_images_assigned_to_its_ancestor(self):
@@ -1813,6 +1961,36 @@ class CollectionDetailRegionFilterTests(TestCase):
             response,
             "Collection has no images in your selected region. Showing all images from Collection.",
         )
+
+    def test_map_view_defaults_to_collection_region_then_source_region(self):
+        self.assertIsNone(
+            self.client.get(self.collection.get_absolute_url()).context[
+                "map_view_region"
+            ]
+        )
+        self.source.region = self.other
+        self.source.save()
+        response = self.client.get(self.collection.get_absolute_url())
+        self.assertEqual(response.context["map_view_region"], self.other)
+        self.collection.region = self.state
+        self.collection.save()
+        response = self.client.get(self.collection.get_absolute_url())
+        self.assertEqual(response.context["map_view_region"], self.state)
+
+    def test_map_view_prefers_browse_region_over_collection_region(self):
+        self.collection.region = self.other
+        self.collection.save()
+        self.client.cookies[REGION_COOKIE_NAME] = self.city.slug
+        response = self.client.get(self.collection.get_absolute_url())
+        self.assertEqual(response.context["map_view_region"], self.city)
+
+    def test_map_view_uses_collection_region_on_fallback(self):
+        self.collection.region = self.other
+        self.collection.save()
+        self.client.cookies[REGION_COOKIE_NAME] = self.empty.slug
+        response = self.client.get(self.collection.get_absolute_url())
+        self.assertTrue(response.context["region_fallback"])
+        self.assertEqual(response.context["map_view_region"], self.other)
 
     def test_empty_collection_keeps_empty_state_and_banner(self):
         self.collection.images.all().delete()
@@ -1955,19 +2133,17 @@ class CollectionDetailRegionFilterTests(TestCase):
         params = {
             "source": self.source.slug,
             "collection": self.collection.slug,
-            "region": "Q1370",
             "difficulty": "easy",
         }
+        self.client.cookies[REGION_COOKIE_NAME] = "Q1370"
         response = self.client.get(url, params)
         self.assertEqual(response.context["current_image"], self.city_image)
         self.assertEqual(response.context["remaining_count"], 1)
-        response = self.client.get(url, {**params, "region": "Q61"})
-        self.assertIsNone(response.context["current_image"])
-        self.assertEqual(response.context["remaining_count"], 0)
-        self.assertEqual(
-            self.client.get(url, {**params, "region": "deleted-region"}).status_code,
-            404,
-        )
+        self.assertFalse(response.context["region_fallback"])
+        self.client.cookies[REGION_COOKIE_NAME] = "Q61"
+        response = self.client.get(url, params)
+        self.assertEqual(response.context["current_image"], self.city_image)
+        self.assertTrue(response.context["region_fallback"])
         response = self.client.get(url, {**params, "image": self.other_image.pk})
         self.assertEqual(response.context["current_image"], self.other_image)
 
@@ -2131,7 +2307,7 @@ class SourceBrowseRegionFilteringTests(StatsEventsMixin, TestCase):
             response.context["top_rated_image"].pk,
             Image.objects.in_region(self.city).values_list("pk", flat=True),
         )
-        self.assertContains(response, "&region=Q43421")
+        self.assertNotContains(response, "&region=")
         detail = self.client.get(self.city_collection.source.get_absolute_url())
         self.assertEqual(detail.context["total_images"], 3)
         self.assertContains(detail, "urlParams.append('region', 'Q43421')")
@@ -3417,6 +3593,364 @@ class SearchRegionFilterTests(TestCase):
         self.assertEqual(ids, self.city_ids)
 
 
+class SearchCollectionFilterTests(TestCase):
+    """The search page's collection filter: ``collections=<ids>`` keeps images
+    from ANY of the listed collections, in every search mode.
+
+    Each endpoint builds its own SQL, so each gets its own test. Text search
+    also accepts the filter on its own, with no query, to browse a collection.
+    """
+
+    TOKEN = "riverbend"
+    ORIGIN_LAT = 37.53
+    ORIGIN_LON = -77.44
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.user = User.objects.create_user(username="osm_coll", password="test")
+        cls.source = Source.objects.create(
+            name="Src",
+            slug="coll-filter-src",
+            url="https://example.com",
+            description="",
+            public=True,
+        )
+        cls.coll_a, cls.coll_b, cls.coll_c = (
+            Collection.objects.create(
+                source=cls.source,
+                name=name,
+                slug=slugify(name),
+                url="https://example.com",
+                public=True,
+            )
+            for name in ("Alpha", "Beta", "Gamma")
+        )
+        cls.img_a1 = cls._make_image("A one", cls.coll_a)
+        cls.img_a2 = cls._make_image("A two", cls.coll_a)
+        cls.img_b = cls._make_image("B one", cls.coll_b)
+        cls.img_c = cls._make_image("C one", cls.coll_c)
+
+        # bulk_create skips save(), which would fetch the item from Wikidata.
+        (item,) = WikidataItem.objects.bulk_create(
+            [WikidataItem(wikidata_id="Q999001", title="Bridge")]
+        )
+        cls.subject = Subject.objects.create(
+            title="Bridge", slug="bridge", wikidata_item=item
+        )
+        SubjectMapping.objects.create(image=cls.img_a1, subject=cls.subject)
+        SubjectMapping.objects.create(image=cls.img_b, subject=cls.subject)
+
+        cls.ab_ids = {cls.img_a1.id, cls.img_a2.id, cls.img_b.id}
+        cls.ab_param = f"{cls.coll_a.id},{cls.coll_b.id}"
+
+    @classmethod
+    def _make_image(cls, title, collection):
+        img = Image.objects.create(
+            collection=collection,
+            title=title,
+            permalink=f"https://img.example.com/{slugify(title)}.jpg",
+            description=f"A photograph of the {cls.TOKEN} district.",
+            embedding=[0.1] * settings.EMBEDDING_DIMENSION,
+        )
+        # 111 m north of the in-view origin, so every image has it in view.
+        Georeference.objects.create(
+            image=img,
+            point=Point(cls.ORIGIN_LON, 37.5310, srid=4326),
+            confidence="medium",
+            georeferenced_by=cls.user,
+        )
+        # Pick up the signal-computed is_searchable flag.
+        img.refresh_from_db()
+        return img
+
+    # -- text search ---------------------------------------------------------
+
+    def _text_search(self, **params):
+        resp = self.client.get("/api/v1/search/text/", params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def test_text_search_keeps_any_selected_collection(self):
+        data = self._text_search(q=self.TOKEN, collections=self.ab_param)
+        self.assertEqual({r["id"] for r in data["results"]}, self.ab_ids)
+        self.assertEqual(data["count"], len(self.ab_ids))
+
+    def test_text_search_combines_collections_with_subjects(self):
+        data = self._text_search(
+            q=self.TOKEN,
+            collections=self.ab_param,
+            with_subjects=str(self.subject.id),
+        )
+        self.assertEqual(
+            {r["id"] for r in data["results"]}, {self.img_a1.id, self.img_b.id}
+        )
+
+    def test_text_search_with_only_a_collection_filter_browses_it(self):
+        # No query text: every image in the collection, unranked.
+        data = self._text_search(collections=str(self.coll_a.id))
+        self.assertEqual(
+            [r["id"] for r in data["results"]],
+            sorted([self.img_a1.id, self.img_a2.id]),
+        )
+        self.assertEqual(data["count"], 2)
+        self.assertIsNone(data["results"][0]["similarity"])
+
+    def test_text_search_with_only_a_subject_filter_browses_it(self):
+        # Used to return nothing: an empty query's trigram distance is 1.0,
+        # which never passed the match threshold.
+        data = self._text_search(with_subjects=str(self.subject.id))
+        self.assertEqual(
+            {r["id"] for r in data["results"]}, {self.img_a1.id, self.img_b.id}
+        )
+
+    def test_text_search_filter_only_html_has_no_match_badge(self):
+        resp = self.client.get(
+            "/api/v1/search/text/",
+            {"collections": str(self.coll_a.id), "format": "html"},
+        )
+        self.assertEqual(resp.status_code, 200)
+        html = resp.content.decode()
+        self.assertIn(f'data-image-id="{self.img_a1.id}"', html)
+        self.assertNotIn("% match", html)
+
+    def test_text_search_without_query_or_filter_is_rejected(self):
+        resp = self.client.get("/api/v1/search/text/", {"collections": ""})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_text_search_rejects_malformed_collections(self):
+        resp = self.client.get(
+            "/api/v1/search/text/", {"q": self.TOKEN, "collections": "1,abc"}
+        )
+        self.assertEqual(resp.status_code, 400)
+        self.assertIn("collections", resp.json()["error"])
+
+    # -- semantic search -----------------------------------------------------
+
+    def _semantic_search(self, **params):
+        with patch(
+            "images.views.search.semantic._get_text_embedding",
+            return_value=[0.1] * settings.EMBEDDING_DIMENSION,
+        ):
+            return self.client.get("/api/v1/search/", {"q": self.TOKEN, **params})
+
+    def test_semantic_search_keeps_any_selected_collection(self):
+        resp = self._semantic_search(collections=self.ab_param)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual({r["id"] for r in resp.json()["results"]}, self.ab_ids)
+
+    def test_semantic_search_rejects_malformed_collections(self):
+        resp = self._semantic_search(collections="abc")
+        self.assertEqual(resp.status_code, 400)
+
+    # -- reverse image search ------------------------------------------------
+
+    def _reverse_search(self, **data):
+        buf = BytesIO()
+        PILImage.new("RGB", (2, 2)).save(buf, format="PNG")
+        upload = SimpleUploadedFile(
+            "query.png", buf.getvalue(), content_type="image/png"
+        )
+        self.client.force_login(self.user)
+        with patch(
+            "images.views.search.reverse_image._get_image_embedding",
+            return_value=[0.1] * settings.EMBEDDING_DIMENSION,
+        ):
+            return self.client.post(
+                "/api/v1/search/reverse/", {"image": upload, **data}
+            )
+
+    def test_reverse_search_keeps_any_selected_collection(self):
+        resp = self._reverse_search(collections=self.ab_param)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual({r["id"] for r in resp.json()["results"]}, self.ab_ids)
+
+    def test_reverse_search_rejects_malformed_collections(self):
+        resp = self._reverse_search(collections="abc")
+        self.assertEqual(resp.status_code, 400)
+
+    # -- in-view search ------------------------------------------------------
+
+    def _in_view(self, **params):
+        return self.client.get(
+            "/api/v1/search/in-view/",
+            {"lat": self.ORIGIN_LAT, "lon": self.ORIGIN_LON, **params},
+        )
+
+    def test_in_view_search_keeps_any_selected_collection(self):
+        resp = self._in_view(collections=self.ab_param)
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual({r["id"] for r in resp.json()["results"]}, self.ab_ids)
+
+    def test_in_view_search_rejects_malformed_collections(self):
+        resp = self._in_view(collections="abc")
+        self.assertEqual(resp.status_code, 400)
+
+
+class CollectionAutocompleteTests(TestCase):
+    """``/api/v1/collections/autocomplete/``, behind the search page's
+    collection filter. Offers public collections with images in the navbar
+    region (rolled up through its sub-regions), matched fuzzily on the
+    collection's or its source's name."""
+
+    URL = "/api/v1/collections/autocomplete/"
+
+    @classmethod
+    def setUpTestData(cls):
+        city_item, state_item = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q43421", title="Richmond"),
+                WikidataItem(wikidata_id="Q1370", title="Virginia"),
+            ]
+        )
+        cls.city = make_region(
+            short_name="Richmond",
+            long_name="Richmond, Virginia",
+            slug="richmond",
+            wikidata_item=city_item,
+        )
+        cls.state = make_region(
+            short_name="Virginia",
+            long_name="Virginia",
+            slug="virginia",
+            wikidata_item=state_item,
+        )
+        RegionAncestor.objects.create(region=cls.city, ancestor=state_item)
+
+        museum = cls._make_source("Valentine Museum")
+        library = cls._make_source("Library of Virginia")
+        private_source = cls._make_source("Private Archive", public=False)
+
+        cls.postcards = cls._make_collection("Postcards", museum, cls.city, images=3)
+        cls.cards = cls._make_collection(
+            "Cards of Old Richmond", museum, cls.city, images=1
+        )
+        cls.aerials = cls._make_collection("Aerial Survey", library, cls.state, 2)
+        cls.hidden = cls._make_collection(
+            "Hidden Postcards", museum, cls.city, images=1, public=False
+        )
+        cls.in_private_source = cls._make_collection(
+            "Private Postcards", private_source, cls.city, images=1
+        )
+        cls.empty = cls._make_collection("Empty Postcards", museum, cls.city, 0)
+        # One postcard depicts the wider state rather than the city.
+        Image.objects.create(
+            collection=cls.postcards,
+            title="Statewide postcard",
+            permalink="https://img.example.com/statewide-postcard.jpg",
+            region=cls.state,
+        )
+
+        # The stats tables are refreshed on commit, which TestCase never does.
+        CollectionStats.refresh_for()
+        CollectionRegionStats.refresh_for()
+
+    @classmethod
+    def _make_source(cls, name, public=True):
+        return Source.objects.create(
+            name=name,
+            slug=slugify(name),
+            url="https://example.com",
+            description="",
+            public=public,
+        )
+
+    @classmethod
+    def _make_collection(cls, name, source, region, images, public=True):
+        collection = Collection.objects.create(
+            source=source,
+            name=name,
+            slug=slugify(name),
+            url="https://example.com",
+            public=public,
+            region=region,
+        )
+        for i in range(images):
+            Image.objects.create(
+                collection=collection,
+                title=f"{name} {i}",
+                permalink=f"https://img.example.com/{slugify(name)}-{i}.jpg",
+            )
+        return collection
+
+    def _get(self, region=None, **params):
+        if region is not None:
+            self.client.cookies[REGION_COOKIE_NAME] = region.slug
+        resp = self.client.get(self.URL, params)
+        self.assertEqual(resp.status_code, 200, resp.content)
+        return resp.json()
+
+    def _ids(self, region=None, **params):
+        return [row["id"] for row in self._get(region, **params)]
+
+    def test_empty_query_lists_public_collections_with_images_by_size(self):
+        self.assertEqual(
+            self._ids(q=""),
+            [self.postcards.id, self.aerials.id, self.cards.id],
+        )
+
+    def test_response_shape(self):
+        self.assertEqual(
+            self._get(q="postcards")[0],
+            {
+                "id": self.postcards.id,
+                "name": "Postcards",
+                "source_name": "Valentine Museum",
+                "image_count": 4,
+            },
+        )
+
+    def test_region_scopes_the_list(self):
+        self.assertEqual(
+            self._ids(region=self.city), [self.postcards.id, self.cards.id]
+        )
+
+    def test_region_rolls_sub_regions_up(self):
+        self.assertEqual(
+            set(self._ids(region=self.state)),
+            {self.postcards.id, self.aerials.id, self.cards.id},
+        )
+
+    def test_image_count_is_regional(self):
+        counts = {row["id"]: row["image_count"] for row in self._get()}
+        self.assertEqual(counts[self.postcards.id], 4)
+        city_counts = {
+            row["id"]: row["image_count"] for row in self._get(region=self.city)
+        }
+        # The statewide postcard isn't in the city.
+        self.assertEqual(city_counts[self.postcards.id], 3)
+
+    def test_hides_non_public_and_empty_collections(self):
+        ids = self._ids(q="postcards")
+        self.assertEqual(ids[0], self.postcards.id)
+        for collection in (self.hidden, self.in_private_source, self.empty):
+            self.assertNotIn(collection.id, ids)
+
+    def test_typo_still_matches(self):
+        self.assertIn(self.postcards.id, self._ids(q="postcrds"))
+
+    def test_matches_source_name(self):
+        self.assertEqual(
+            set(self._ids(q="valentine")), {self.postcards.id, self.cards.id}
+        )
+
+    def test_prefix_outranks_substring(self):
+        # "Cards of Old Richmond" starts with the query; "Postcards" only
+        # contains it.
+        self.assertEqual(self._ids(q="cards")[:2], [self.cards.id, self.postcards.id])
+
+    def test_overlong_query_returns_nothing(self):
+        self.assertEqual(self._get(q="x" * 101), [])
+
+    def test_ids_lookup_ignores_region_but_not_visibility(self):
+        rows = self._get(region=self.city, ids=f"{self.aerials.id},{self.hidden.id}")
+        self.assertEqual([row["id"] for row in rows], [self.aerials.id])
+        self.assertEqual(rows[0]["image_count"], 2)
+
+    def test_ids_lookup_rejects_malformed_ids(self):
+        resp = self.client.get(self.URL, {"ids": "1,abc"})
+        self.assertEqual(resp.status_code, 400)
+
+
 class BulkImageFlagTests(TestCase):
     """The staff-only bulk endpoints that mark images "from above" (aerial) or
     "will not georeference". They report the number of images actually changed
@@ -3537,6 +4071,274 @@ class BulkImageFlagTests(TestCase):
         self.client.force_login(self.staff)
         resp = self.client.get(self.FROM_ABOVE_URL)
         self.assertEqual(resp.status_code, 405)
+
+
+class BulkRegionChangeTests(StatsEventsMixin, TestCase):
+    """The staff-only bulk region endpoints: the preview that tells staff
+    which regions a selection is in (and whether each image sets its own or
+    inherits it), and the write that sets or clears the image-level region.
+
+    The collection inherits Richmond from its source; a second collection
+    sets San Antonio itself, and a third collection's source has no region.
+    """
+
+    PREVIEW_URL = "/api/v1/bulk/region/preview/"
+    SET_URL = "/api/v1/bulk/region/"
+
+    @classmethod
+    def setUpTestData(cls):
+        richmond_item, san_antonio_item, austin_item = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q43421", title="Richmond"),
+                WikidataItem(wikidata_id="Q975", title="San Antonio"),
+                WikidataItem(wikidata_id="Q16559", title="Austin"),
+            ]
+        )
+        cls.richmond = make_region(
+            short_name="Richmond",
+            long_name="Richmond, Virginia",
+            slug="richmond",
+            wikidata_item=richmond_item,
+        )
+        cls.san_antonio = make_region(
+            short_name="San Antonio",
+            long_name="San Antonio, Texas",
+            slug="san-antonio",
+            wikidata_item=san_antonio_item,
+        )
+        cls.austin = make_region(
+            short_name="Austin",
+            long_name="Austin, Texas",
+            slug="austin",
+            wikidata_item=austin_item,
+        )
+
+        cls.source = Source.objects.create(
+            name="Src",
+            slug="src",
+            url="https://example.com",
+            description="",
+            region=cls.richmond,
+        )
+        cls.collection = Collection.objects.create(
+            source=cls.source, name="Col", slug="col", url="https://example.com"
+        )
+        cls.texas_collection = Collection.objects.create(
+            source=cls.source,
+            name="Texas",
+            slug="texas",
+            url="https://example.com",
+            region=cls.san_antonio,
+        )
+        cls.unplaced_source = Source.objects.create(
+            name="Unplaced", slug="unplaced", url="https://example.com", description=""
+        )
+        cls.unplaced_collection = Collection.objects.create(
+            source=cls.unplaced_source,
+            name="Unplaced",
+            slug="unplaced",
+            url="https://example.com",
+        )
+
+        cls.staff = User.objects.create_user(username="osm_staff", is_staff=True)
+        cls.regular = User.objects.create_user(username="osm_regular")
+
+    def make_images(self, n, prefix="img", **kwargs):
+        return [self.img(f"{prefix}{i}", **kwargs) for i in range(n)]
+
+    def post(self, url, payload):
+        return self.client.post(url, payload, content_type="application/json")
+
+    def ids(self, images):
+        return [img.id for img in images]
+
+    def region_rows(self, collection=None):
+        """{region slug: total_images} for a collection."""
+        return {
+            row.region.slug: row.total_images
+            for row in CollectionRegionStats.objects.filter(
+                collection=collection or self.collection, total_images__gt=0
+            ).select_related("region")
+        }
+
+    # -- preview -----------------------------------------------------------
+
+    def test_preview_splits_image_level_from_inherited(self):
+        inherits_source = self.make_images(3, prefix="rva")
+        inherits_collection = self.make_images(
+            1, prefix="tx", collection=self.texas_collection
+        )
+        no_region = self.make_images(
+            1, prefix="none", collection=self.unplaced_collection
+        )
+        set_san_antonio = self.make_images(2, prefix="sa", region=self.san_antonio)
+        set_austin = self.make_images(1, prefix="atx", region=self.austin)
+
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.PREVIEW_URL,
+            {
+                "image_ids": self.ids(
+                    inherits_source
+                    + inherits_collection
+                    + no_region
+                    + set_san_antonio
+                    + set_austin
+                )
+            },
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["total"], 8)
+        self.assertEqual(
+            [(g["region"]["wikidata_id"], g["count"]) for g in body["image_level"]],
+            [("Q975", 2), ("Q16559", 1)],
+        )
+        self.assertEqual(
+            body["image_level"][0]["region"]["long_name"], "San Antonio, Texas"
+        )
+        # The inherited San Antonio image comes from its collection, the
+        # Richmond ones from their source; neither is lumped in with images
+        # that set San Antonio themselves.
+        inherited = {
+            (g["region"] or {}).get("wikidata_id"): g["count"]
+            for g in body["inherited"]
+        }
+        self.assertEqual(inherited, {"Q43421": 3, "Q975": 1, None: 1})
+        self.assertEqual(body["inherited"][0]["region"]["wikidata_id"], "Q43421")
+
+    def test_preview_requires_staff(self):
+        images = self.make_images(1)
+        resp = self.post(self.PREVIEW_URL, {"image_ids": self.ids(images)})
+        self.assertEqual(resp.status_code, 401)
+        self.client.force_login(self.regular)
+        resp = self.post(self.PREVIEW_URL, {"image_ids": self.ids(images)})
+        self.assertEqual(resp.status_code, 403)
+
+    def test_preview_unknown_image_is_not_found(self):
+        images = self.make_images(1)
+        self.client.force_login(self.staff)
+        resp = self.post(self.PREVIEW_URL, {"image_ids": [images[0].id, 999999]})
+        self.assertEqual(resp.status_code, 404)
+        self.assertFalse(resp.json()["success"])
+
+    # -- setting a region --------------------------------------------------
+
+    def test_staff_sets_region(self):
+        inheriting = self.make_images(3, prefix="rva")
+        elsewhere = self.make_images(1, prefix="atx", region=self.austin)
+        already = self.make_images(1, prefix="sa", region=self.san_antonio)
+        version = TileVersion.get_version()
+
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.SET_URL,
+            {"image_ids": self.ids(inheriting + elsewhere + already), "region": "Q975"},
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        # 5 selected, 1 already set to San Antonio -> only 4 written.
+        self.assertEqual(body["updated_count"], 4)
+        self.assertEqual(body["region"]["wikidata_id"], "Q975")
+        for img in inheriting + elsewhere + already:
+            img.refresh_from_db()
+            self.assertEqual(img.region, self.san_antonio)
+        self.assertEqual(TileVersion.get_version(), version + 1)
+
+    def test_setting_region_refreshes_region_stats(self):
+        images = self.make_images(3, prefix="rva")
+        self.assertEqual(self.region_rows(), {"richmond": 3})
+
+        self.client.force_login(self.staff)
+        self.post(self.SET_URL, {"image_ids": self.ids(images[:2]), "region": "Q975"})
+
+        self.assertEqual(self.region_rows(), {"richmond": 1, "san-antonio": 2})
+
+    def test_noop_change_leaves_tiles_alone(self):
+        images = self.make_images(2, region=self.san_antonio)
+        version = TileVersion.get_version()
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.SET_URL, {"image_ids": self.ids(images), "region": "Q975"}
+        )
+        self.assertEqual(resp.json()["updated_count"], 0)
+        self.assertEqual(TileVersion.get_version(), version)
+
+    # -- clearing ----------------------------------------------------------
+
+    def test_staff_clears_image_level_region(self):
+        pinned = self.make_images(2, prefix="sa", region=self.san_antonio)
+        inheriting = self.make_images(1, prefix="rva")
+        self.assertEqual(self.region_rows(), {"richmond": 1, "san-antonio": 2})
+
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.SET_URL, {"image_ids": self.ids(pinned + inheriting), "region": None}
+        )
+
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(
+            resp.json(), {"success": True, "updated_count": 2, "region": None}
+        )
+        for img in pinned:
+            img.refresh_from_db()
+            self.assertIsNone(img.region)
+        self.assertEqual(self.region_rows(), {"richmond": 3})
+
+    # -- validation and permissions ----------------------------------------
+
+    def test_missing_region_key_is_bad_request(self):
+        images = self.make_images(1, region=self.san_antonio)
+        self.client.force_login(self.staff)
+        resp = self.post(self.SET_URL, {"image_ids": self.ids(images)})
+        self.assertEqual(resp.status_code, 400)
+        images[0].refresh_from_db()
+        self.assertEqual(images[0].region, self.san_antonio)
+
+    def test_unknown_or_malformed_region_is_bad_request(self):
+        images = self.make_images(1)
+        self.client.force_login(self.staff)
+        for region in ("Q1", 975, ["Q975"]):
+            with self.subTest(region=region):
+                resp = self.post(
+                    self.SET_URL, {"image_ids": self.ids(images), "region": region}
+                )
+                self.assertEqual(resp.status_code, 400)
+        images[0].refresh_from_db()
+        self.assertIsNone(images[0].region)
+
+    def test_unknown_image_writes_nothing(self):
+        images = self.make_images(2)
+        self.client.force_login(self.staff)
+        resp = self.post(
+            self.SET_URL, {"image_ids": [*self.ids(images), 999999], "region": "Q975"}
+        )
+        self.assertEqual(resp.status_code, 404)
+        for img in images:
+            img.refresh_from_db()
+            self.assertIsNone(img.region)
+
+    def test_too_many_images_is_bad_request(self):
+        self.client.force_login(self.staff)
+        with self.settings(BULK_MAX_IMAGE_IDS=2):
+            resp = self.post(self.SET_URL, {"image_ids": [1, 2, 3], "region": "Q975"})
+        self.assertEqual(resp.status_code, 400)
+
+    def test_set_requires_staff(self):
+        images = self.make_images(1)
+        payload = {"image_ids": self.ids(images), "region": "Q975"}
+        self.assertEqual(self.post(self.SET_URL, payload).status_code, 401)
+        self.client.force_login(self.regular)
+        self.assertEqual(self.post(self.SET_URL, payload).status_code, 403)
+        images[0].refresh_from_db()
+        self.assertIsNone(images[0].region)
+
+    def test_get_is_not_allowed(self):
+        self.client.force_login(self.staff)
+        self.assertEqual(self.client.get(self.SET_URL).status_code, 405)
+        self.assertEqual(self.client.get(self.PREVIEW_URL).status_code, 405)
 
 
 class UserGeoreferencesPageTests(TestCase):
@@ -3777,34 +4579,36 @@ class CompassLabelTests(SimpleTestCase):
         self.assertIsNone(compass_label(None))
 
 
-class DetectAddressesRegionTests(SimpleTestCase):
-    def setUp(self):
-        self.site_settings = SimpleNamespace(
-            default_search_bbox_west=-2,
-            default_search_bbox_south=52,
-            default_search_bbox_east=-1,
-            default_search_bbox_north=53,
-        )
+def _bounds(west, south, east, north):
+    bounds = Polygon.from_bbox((west, south, east, north))
+    bounds.srid = 4326
+    return bounds
 
+
+class DetectAddressesRegionTests(SimpleTestCase):
     def test_region_search_bounds_become_a_geopy_viewbox(self):
-        map_bounds = Polygon.from_bbox((-79, 36, -75, 40))
-        map_bounds.srid = 4326
-        geocoder_bounds = Polygon.from_bbox((-78.8, 36.2, -75.2, 39.8))
-        geocoder_bounds.srid = 4326
         region = Region(
-            map_bounds=map_bounds,
-            geocoder_bounds=geocoder_bounds,
+            map_bounds=_bounds(-79, 36, -75, 40),
+            geocoder_bounds=_bounds(-78.8, 36.2, -75.2, 39.8),
         )
         self.assertEqual(
-            DetectAddressesCommand.get_search_viewbox(region, self.site_settings),
+            DetectAddressesCommand.get_search_viewbox(region),
             ((36.2, -78.8), (39.8, -75.2)),
         )
 
-    def test_site_search_bounds_are_the_no_region_fallback(self):
+    def test_map_bounds_stand_in_for_missing_geocoder_bounds(self):
+        region = Region(map_bounds=_bounds(-79, 36, -75, 40))
         self.assertEqual(
-            DetectAddressesCommand.get_search_viewbox(None, self.site_settings),
-            ((52, -2), (53, -1)),
+            DetectAddressesCommand.get_search_viewbox(region),
+            ((36, -79), (40, -75)),
         )
+
+    def test_no_region_has_no_viewbox(self):
+        # No sitewide fallback area: the caller skips the image instead.
+        self.assertIsNone(DetectAddressesCommand.get_search_viewbox(None))
+
+    def test_region_without_bounds_has_no_viewbox(self):
+        self.assertIsNone(DetectAddressesCommand.get_search_viewbox(Region()))
 
     def test_region_name_disambiguates_the_nominatim_query(self):
         command = DetectAddressesCommand()
@@ -3825,6 +4629,95 @@ class DetectAddressesRegionTests(SimpleTestCase):
             bounded=True,
             exactly_one=True,
         )
+
+
+class DetectAddressesCommandTests(TestCase):
+    """Images are geocoded only inside their region's search bounds."""
+
+    TITLE = "House at 2013 Monument Ave."
+
+    @classmethod
+    def setUpTestData(cls):
+        source = Source.objects.create(
+            name="Src", slug="src", url="https://example.com", description=""
+        )
+        cls.collection = Collection.objects.create(
+            source=source, name="Col", slug="col", url="https://example.com"
+        )
+        items = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q43421", title="Richmond"),
+                WikidataItem(wikidata_id="Q49231", title="Norfolk"),
+            ]
+        )
+        cls.bounded = make_region(
+            short_name="Richmond",
+            long_name="Richmond, Virginia",
+            slug="richmond",
+            wikidata_item=items[0],
+            geocoder_bounds=_bounds(-77.6, 37.4, -77.3, 37.7),
+        )
+        cls.unbounded = make_region(
+            short_name="Norfolk",
+            long_name="Norfolk, Virginia",
+            slug="norfolk",
+            wikidata_item=items[1],
+        )
+
+    def img(self, slug, region=None):
+        return Image.objects.create(
+            collection=self.collection,
+            title=self.TITLE,
+            permalink=f"https://img.example.com/{slug}.jpg",
+            region=region,
+        )
+
+    def run_command(self, **options):
+        stdout = StringIO()
+        location = SimpleNamespace(latitude=37.55, longitude=-77.45)
+        with patch.object(
+            DetectAddressesCommand, "geocode_address", return_value=location
+        ) as geocode_address:
+            call_command(
+                "detect_addresses",
+                collection_id=self.collection.pk,
+                stdout=stdout,
+                **options,
+            )
+        return geocode_address, stdout.getvalue()
+
+    def test_images_without_region_bounds_are_skipped(self):
+        no_region = self.img("no-region")
+        no_bounds = self.img("no-bounds", region=self.unbounded)
+        geocode_address, output = self.run_command()
+        geocode_address.assert_not_called()
+        self.assertIn("Skipped (no region search bounds): 2", output)
+        self.assertIn("Successfully geocoded: 0", output)
+        no_region.refresh_from_db()
+        no_bounds.refresh_from_db()
+        self.assertIsNone(no_region.detected_address)
+        self.assertIsNone(no_bounds.detected_address)
+
+    def test_dry_run_reports_skips_without_geocoding(self):
+        self.img("no-region")
+        self.img("bounded", region=self.bounded)
+        geocode_address, output = self.run_command(dry_run=True)
+        geocode_address.assert_not_called()
+        self.assertIn("Skipped (no region search bounds): 1", output)
+        self.assertNotIn("Successfully geocoded", output)
+
+    def test_region_bounds_scope_the_geocoder(self):
+        image = self.img("bounded", region=self.bounded)
+        geocode_address, output = self.run_command()
+        geocode_address.assert_called_once()
+        args = geocode_address.call_args.args
+        self.assertEqual(args[3], ((37.4, -77.6), (37.7, -77.3)))
+        self.assertEqual(args[4], "Richmond, Virginia")
+        self.assertIn("Skipped (no region search bounds): 0", output)
+        self.assertIn("Successfully geocoded: 1", output)
+        image.refresh_from_db()
+        self.assertAlmostEqual(image.detected_address.x, -77.45)
+        self.assertAlmostEqual(image.detected_address.y, 37.55)
 
 
 # ---------------------------------------------------------------------------
@@ -5025,13 +5918,6 @@ class HomeSubjectsOrderAdminFormTests(TestCase):
                 "site_subtitle": "A community effort",
                 "footer_content": "<p>Footer</p>",
                 "admin_email": "admin@example.com",
-                "default_map_longitude": -77.4,
-                "default_map_latitude": 37.5,
-                "default_map_zoom": 12,
-                "default_search_bbox_west": -78,
-                "default_search_bbox_south": 37,
-                "default_search_bbox_east": -77,
-                "default_search_bbox_north": 38,
                 "home_feed_item_count": 5,
                 "home_subjects_image": self.image.pk,
                 "home_subjects_order": f"{self.hall.subject_id},{self.station.subject_id}",
@@ -5173,3 +6059,1334 @@ class SimilarImagesRegionTests(TestCase):
         self.assertIsNone(response.context["browse_region"])
         self.assertFalse(response.context["region_fallback"])
         self.assertNotContains(response, "of 4 images in")
+
+
+class ImageDetailQueryCountTests(TestCase):
+    """The image detail page is the most crawled page on the site, so its
+    query count must not grow with an image's georeferences, validations,
+    comments or duplicates."""
+
+    SQUARE = Polygon(
+        (
+            (-77.44, 37.53),
+            (-77.43, 37.53),
+            (-77.43, 37.54),
+            (-77.44, 37.54),
+            (-77.44, 37.53),
+        ),
+        srid=4326,
+    )
+
+    @classmethod
+    def setUpTestData(cls):
+        source = Source.objects.create(
+            name="Detail source",
+            slug="detail-source",
+            url="https://example.com/detail",
+            description="",
+        )
+        cls.collection = Collection.objects.create(
+            source=source, name="Detail collection", slug="detail-collection"
+        )
+        cls.image = Image.objects.create(
+            collection=cls.collection,
+            title="Detail image",
+            permalink="https://img.example.com/detail.jpg",
+        )
+        cls.url = reverse("images:image_detail", args=[cls.image.id])
+        cls.user_count = 0
+
+    def make_user(self):
+        type(self).user_count += 1
+        return User.objects.create_user(f"detail_user_{self.user_count}")
+
+    def add_activity(self, hours_ago):
+        """One more round of everything the page renders per item."""
+        when = timezone.now() - datetime.timedelta(hours=hours_ago)
+        georeference = Georeference.objects.create(
+            image=self.image,
+            point=Point(-77.43, 37.54, srid=4326),
+            confidence="high",
+            direction=90,
+            georeferenced_by=self.make_user(),
+        )
+        Georeference.objects.filter(pk=georeference.pk).update(georeferenced_at=when)
+        aerial = AerialGeoreference.objects.create(
+            image=self.image,
+            polygon=self.SQUARE,
+            confidence="medium",
+            georeferenced_by=self.make_user(),
+        )
+        for _ in range(2):
+            GeoreferenceValidation.objects.create(
+                georeference=georeference,
+                validated_by=self.make_user(),
+                validation="correct",
+            )
+            AerialGeoreferenceValidation.objects.create(
+                georeference=aerial,
+                validated_by=self.make_user(),
+                validation="uncertain",
+            )
+        Comment.objects.create(
+            image=self.image, commented_by=self.make_user(), text="A comment"
+        )
+        Image.objects.create(
+            collection=self.collection,
+            title=f"Duplicate {hours_ago}",
+            permalink=f"https://img.example.com/duplicate-{hours_ago}.jpg",
+            duplicate_of=self.image,
+        )
+        return georeference
+
+    def count_queries(self):
+        with CaptureQueriesContext(connection) as queries:
+            response = self.client.get(self.url)
+        self.assertEqual(response.status_code, 200)
+        return len(queries), response
+
+    def test_query_count_does_not_grow_with_activity(self):
+        self.add_activity(hours_ago=10)
+        baseline, _ = self.count_queries()
+
+        for hours_ago in (9, 8, 7):
+            self.add_activity(hours_ago)
+        busier, response = self.count_queries()
+
+        self.assertEqual(busier, baseline)
+        self.assertContains(response, "Timeline")
+        self.assertContains(response, "4 images marked as duplicates of this one")
+
+    def test_page_shows_the_most_recent_georeference(self):
+        self.add_activity(hours_ago=5)
+        latest = self.add_activity(hours_ago=1)
+        self.add_activity(hours_ago=3)
+
+        _, response = self.count_queries()
+
+        self.assertEqual(response.context["georeference"], latest)
+        self.assertContains(response, f"id: {latest.id},")
+        self.assertContains(
+            response,
+            reverse("images:validate_georeference", args=[latest.id]),
+        )
+
+
+def tile_for(lon, lat, z):
+    """The (x, y) of the web-mercator tile holding lon/lat at zoom z."""
+    n = 2**z
+    x = int((lon + 180) / 360 * n)
+    y = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
+    return x, y
+
+
+@override_settings(MAP_TILE_CLUSTER_MAX_ZOOM=8, MAP_TILE_DETAIL_MIN_ZOOM=12)
+class ImagePointTileTests(TestCase):
+    """The image_points vector tiles: clustered at low zoom, per image above."""
+
+    LON, LAT = -77.43, 37.54
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.source = Source.objects.create(
+            name="Src", slug="src", url="https://example.com", description=""
+        )
+        cls.collection = Collection.objects.create(
+            source=cls.source, name="Main", slug="main"
+        )
+        cls.other_collection = Collection.objects.create(
+            source=cls.source, name="Other", slug="other"
+        )
+
+    def add_image(self, dates=None, collection=None, point=None, direction=90):
+        start, end = dates or (None, None)
+        image = Image.objects.create(
+            collection=collection or self.collection,
+            title="Image",
+            permalink="https://img.example.com/image.jpg",
+        )
+        # save() derives the fuzzy dates from edtf_date; set them directly.
+        Image.objects.filter(pk=image.pk).update(
+            fuzzy_start_decdate=start, fuzzy_end_decdate=end
+        )
+        Georeference.objects.create(
+            image=image,
+            point=point or Point(self.LON, self.LAT),
+            direction=direction,
+            confidence="high",
+        )
+        return image
+
+    def refresh_view(self):
+        with connection.cursor() as cursor:
+            cursor.execute("REFRESH MATERIALIZED VIEW public_georeferences_mvt")
+
+    def get_tile(self, z, x=None, y=None, **params):
+        if x is None:
+            x, y = tile_for(self.LON, self.LAT, z)
+        url = reverse("images:vector_tiles", kwargs={"v": 1, "z": z, "x": x, "y": y})
+        return self.client.get(url, params)
+
+    def features(self, z, x=None, y=None, **params):
+        response = self.get_tile(z, x, y, **params)
+        self.assertEqual(response.status_code, 200)
+        if not response.content:
+            return []
+        return mapbox_vector_tile.decode(response.content)["image_points"]["features"]
+
+    def test_images_sharing_cell_and_dates_merge_into_one_counted_feature(self):
+        self.add_image((1920, 1920))
+        self.add_image((1920, 1920))
+        self.add_image((1920, 1930))
+        self.add_image()
+        self.refresh_view()
+
+        features = self.features(3)
+        by_dates = {
+            (
+                f["properties"].get("fuzzy_start_decdate"),
+                f["properties"].get("fuzzy_end_decdate"),
+            ): f["properties"]
+            for f in features
+        }
+        self.assertEqual(len(features), 3)
+        self.assertEqual(by_dates[(1920, 1920)]["n"], 2)
+        self.assertEqual(by_dates[(1920, 1930)]["n"], 1)
+        # Undated images cluster together too; null dates are simply absent.
+        self.assertEqual(by_dates[(None, None)], {"n": 1})
+        self.assertEqual(
+            set(by_dates[(1920, 1920)]),
+            {"fuzzy_start_decdate", "fuzzy_end_decdate", "n"},
+        )
+        self.assertEqual(sum(f["properties"]["n"] for f in features), 4)
+        # One cell: every cluster sits on the same snapped point.
+        self.assertEqual(len({tuple(f["geometry"]["coordinates"]) for f in features}), 1)
+
+    def test_points_opt_out_and_higher_zooms_return_each_image(self):
+        images = [self.add_image((1920, 1920)) for _ in range(3)]
+        self.refresh_view()
+        expected_ids = {image.pk for image in images}
+
+        response = self.get_tile(3, points=1)
+        # Not a filter: the opt-out keeps the long versioned edge cache.
+        self.assertEqual(
+            response["Cache-Control"], "public, max-age=86400, s-maxage=604800"
+        )
+        for features in (self.features(3, points=1), self.features(9)):
+            self.assertEqual({f["properties"]["id"] for f in features}, expected_ids)
+            self.assertNotIn("n", features[0]["properties"])
+
+    def test_filters_apply_before_clustering(self):
+        self.add_image((1920, 1920))
+        self.add_image((1920, 1920))
+        self.add_image((1920, 1920), collection=self.other_collection)
+        self.refresh_view()
+
+        self.assertEqual(
+            [f["properties"]["n"] for f in self.features(3)], [3]
+        )
+        self.assertEqual(
+            [
+                f["properties"]["n"]
+                for f in self.features(3, collection=self.collection.pk)
+            ],
+            [2],
+        )
+
+    def test_point_on_a_shared_tile_edge_belongs_to_one_clustered_tile(self):
+        # Longitude 0 is the edge between z1 tiles x=0 and x=1.
+        self.add_image((1920, 1920), point=Point(0, 10))
+        self.refresh_view()
+
+        clustered = self.features(1, 0, 0) + self.features(1, 1, 0)
+        self.assertEqual(sum(f["properties"]["n"] for f in clustered), 1)
+
+    @override_settings(MAP_TILE_CLUSTER_MAX_ZOOM=-1)
+    def test_negative_cluster_zoom_disables_clustering(self):
+        image = self.add_image((1920, 1920))
+        self.add_image((1920, 1920))
+        self.refresh_view()
+
+        features = self.features(0)
+        self.assertEqual(len(features), 2)
+        self.assertIn(image.pk, {f["properties"]["id"] for f in features})
+
+    def test_popup_details_are_added_only_from_detail_zoom(self):
+        self.add_image((1920, 1920))
+        self.refresh_view()
+
+        (low,) = self.features(11)
+        (high,) = self.features(12)
+        base = {"id", "fuzzy_start_decdate", "fuzzy_end_decdate", "scale", "direction"}
+        self.assertEqual(set(low["properties"]), base)
+        # Null columns (original/EDTF dates here) are left out of the tile.
+        self.assertEqual(set(high["properties"]), base | {"thumbnail", "confidence"})
+
+    def get_bounds(self, **params):
+        url = reverse("images:vector_tiles_bounds", kwargs={"v": 1})
+        response = self.client.get(url, params)
+        self.assertEqual(response.status_code, 200)
+        return response.json()["bbox"]
+
+    def assertBboxAlmostEqual(self, bbox, expected):
+        self.assertIsNotNone(bbox)
+        for actual, wanted in zip(bbox, expected, strict=True):
+            self.assertAlmostEqual(actual, wanted, places=6)
+
+    def test_bounds_are_exact_where_low_zoom_tiles_snap(self):
+        # A tight cluster (Riverside, CA) that the z0 tile snaps onto a single
+        # grid point kilometres away; the bounds must be the real points.
+        subject = Subject.objects.create(
+            title="Woman's Club",
+            wikidata_item=WikidataItem.objects.create(
+                wikidata_id="Q142153392", title="Woman's Club"
+            ),
+        )
+        for lon, lat in [(-117.376441, 33.979172), (-117.376879, 33.978437)]:
+            image = self.add_image((1920, 1920), point=Point(lon, lat))
+            SubjectMapping.objects.create(image=image, subject=subject)
+        self.add_image((1920, 1920))  # elsewhere, not of the subject
+        self.refresh_view()
+
+        self.assertBboxAlmostEqual(
+            self.get_bounds(subject=subject.pk),
+            [-117.376879, 33.978437, -117.376441, 33.979172],
+        )
+
+    def test_bounds_follow_tile_filters(self):
+        self.add_image(point=Point(-77.5, 37.5))
+        self.add_image(point=Point(-77.4, 37.6))
+        self.add_image(point=Point(-80.0, 40.0), collection=self.other_collection)
+        self.refresh_view()
+
+        self.assertBboxAlmostEqual(
+            self.get_bounds(collection=self.collection.pk),
+            [-77.5, 37.5, -77.4, 37.6],
+        )
+        self.assertBboxAlmostEqual(self.get_bounds(), [-80.0, 37.5, -77.4, 40.0])
+
+    def test_bounds_are_null_without_matching_images(self):
+        self.add_image()
+        self.refresh_view()
+
+        self.assertIsNone(self.get_bounds(collection=self.other_collection.pk))
+
+
+class ContributorFixturesMixin(StatsEventsMixin):
+    """Users, regions, and georeference helpers for the contributor tests.
+
+    Richmond's P131 chain reaches Virginia, so an image in Richmond counts
+    toward both.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        city_item, state_item = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q43421", title="Richmond"),
+                WikidataItem(wikidata_id="Q1370", title="Virginia"),
+            ]
+        )
+        cls.city = make_region(
+            short_name="Richmond",
+            long_name="Richmond, Virginia",
+            slug="richmond",
+            wikidata_item=city_item,
+        )
+        cls.state = make_region(
+            short_name="Virginia",
+            long_name="Virginia",
+            slug="virginia",
+            wikidata_item=state_item,
+        )
+        RegionAncestor.objects.create(region=cls.city, ancestor=state_item)
+        cls.source = Source.objects.create(
+            name="Src", slug="src", url="https://example.com", description=""
+        )
+        cls.collection = Collection.objects.create(
+            source=cls.source, name="Col", slug="col", url="https://example.com"
+        )
+        cls.other = Collection.objects.create(
+            source=cls.source, name="Other", slug="other", url="https://example.com"
+        )
+
+    def user(self, name, picture=True):
+        user = User.objects.create_user(f"osm_{name}", first_name=name)
+        if picture:
+            UserProfile.objects.create(
+                user=user, profile_picture_url=f"https://r2.example.com/{name}.png"
+            )
+        return user
+
+    def georef(self, image, user, n=1):
+        with self.stats_events():
+            created = [
+                Georeference.objects.create(
+                    image=image,
+                    point=Point(-77.43, 37.54, srid=4326),
+                    confidence="high",
+                    georeferenced_by=user,
+                )
+                for _ in range(n)
+            ]
+        return created[0]
+
+    def aerial_georef(self, image, user):
+        with self.stats_events():
+            return AerialGeoreference.objects.create(
+                image=image,
+                polygon=Polygon(
+                    (
+                        (-77.44, 37.53),
+                        (-77.43, 37.53),
+                        (-77.43, 37.54),
+                        (-77.44, 37.53),
+                    ),
+                    srid=4326,
+                ),
+                confidence="medium",
+                georeferenced_by=user,
+            )
+
+    def set_region(self, obj, region):
+        with self.stats_events():
+            obj.region = region
+            obj.save()
+
+
+class CollectionContributorStatsTests(ContributorFixturesMixin, TestCase):
+    """The per-(collection, region, user) rows stay correct as georeferences,
+    images, and region assignments change."""
+
+    def rows(self, collection=None):
+        """{(region slug or None, username): count} for a collection."""
+        return {
+            (row.region.slug if row.region else None, row.user.first_name): (
+                row.georeference_count
+            )
+            for row in CollectionContributorStats.objects.filter(
+                collection=collection or self.collection
+            ).select_related("region", "user")
+        }
+
+    def test_georeference_create_and_delete(self):
+        alice = self.user("alice")
+        georef = self.georef(self.img("A"), alice)
+        self.assertEqual(self.rows(), {(None, "alice"): 1})
+
+        with self.stats_events():
+            georef.delete()
+        # Zeroed rather than deleted; the reconcile collects it later
+        self.assertEqual(self.rows(), {(None, "alice"): 0})
+
+    def test_counts_point_and_aerial_but_not_anonymous_or_duplicates(self):
+        alice = self.user("alice")
+        image = self.img("A")
+        self.georef(image, alice, n=2)
+        self.aerial_georef(self.img("Aerial", aerial=True), alice)
+        with self.stats_events():
+            Georeference.objects.create(
+                image=self.img("Anon"), point=Point(-77.43, 37.54, srid=4326)
+            )
+        self.georef(self.img("Dup", duplicate_of=image), alice)
+
+        self.assertEqual(self.rows(), {(None, "alice"): 3})
+
+    def test_first_georeferenced_at_is_the_earliest(self):
+        alice = self.user("alice")
+        first = self.georef(self.img("A"), alice)
+        self.georef(self.img("B"), alice)
+        row = CollectionContributorStats.objects.get(region=None)
+        self.assertEqual(row.first_georeferenced_at, first.georeferenced_at)
+
+    def test_region_rows_roll_up_the_p131_chain(self):
+        self.set_region(self.collection, self.city)
+        self.georef(self.img("A"), self.user("alice"))
+        self.assertEqual(
+            self.rows(),
+            {(None, "alice"): 1, ("richmond", "alice"): 1, ("virginia", "alice"): 1},
+        )
+
+    def test_image_without_region_counts_only_collection_wide(self):
+        self.georef(self.img("A"), self.user("alice"))
+        self.assertEqual(self.rows(), {(None, "alice"): 1})
+
+    def test_georeference_write_refreshes_only_its_author(self):
+        alice, bob = self.user("alice"), self.user("bob")
+        # Images first: an image save rightly refreshes every user's rows
+        first, second = self.img("A"), self.img("B")
+        self.georef(first, bob)
+        # Plant drift in bob's row: alice's write must not touch it
+        CollectionContributorStats.objects.filter(user=bob).update(
+            georeference_count=99
+        )
+        self.georef(second, alice)
+        self.assertEqual(self.rows(), {(None, "alice"): 1, (None, "bob"): 99})
+
+    def test_georeference_moved_to_another_collection(self):
+        # The duplicate-merge view re-points georeferences one at a time
+        alice = self.user("alice")
+        georef = self.georef(self.img("A"), alice)
+        with self.stats_events():
+            georef.image = self.img("B", collection=self.other)
+            georef.save()
+        self.assertEqual(self.rows(), {(None, "alice"): 0})
+        self.assertEqual(self.rows(self.other), {(None, "alice"): 1})
+
+    def test_georeference_reassigned_to_another_user(self):
+        alice, bob = self.user("alice"), self.user("bob")
+        georef = self.georef(self.img("A"), alice)
+        with self.stats_events():
+            georef.georeferenced_by = bob
+            georef.save()
+        self.assertEqual(self.rows(), {(None, "alice"): 0, (None, "bob"): 1})
+
+    def test_image_moved_to_another_collection(self):
+        image = self.img("A")
+        self.georef(image, self.user("alice"))
+        with self.stats_events():
+            image.collection = self.other
+            image.save()
+        self.assertEqual(self.rows(), {(None, "alice"): 0})
+        self.assertEqual(self.rows(self.other), {(None, "alice"): 1})
+
+    def test_image_region_change_moves_region_rows(self):
+        image = self.img("A")
+        self.georef(image, self.user("alice"))
+        with self.stats_events():
+            image.region = self.state
+            image.save(update_fields=["region"])
+        self.assertEqual(self.rows(), {(None, "alice"): 1, ("virginia", "alice"): 1})
+
+    def test_source_region_change_reaches_inheriting_collections(self):
+        self.georef(self.img("A"), self.user("alice"))
+        self.set_region(self.source, self.city)
+        self.assertEqual(
+            self.rows(),
+            {(None, "alice"): 1, ("richmond", "alice"): 1, ("virginia", "alice"): 1},
+        )
+
+    def test_reconcile_heals_drift_and_collects_aged_zeros(self):
+        alice, bob = self.user("alice"), self.user("bob")
+        self.georef(self.img("A"), alice)
+        CollectionContributorStats.objects.filter(user=alice).update(
+            georeference_count=99
+        )
+        CollectionContributorStats.objects.create(
+            collection=self.collection, user=bob, georeference_count=5
+        )
+
+        reconcile_collection_contributor_stats()
+        self.assertEqual(self.rows(), {(None, "alice"): 1, (None, "bob"): 0})
+
+        CollectionContributorStats.objects.update(
+            updated_at=timezone.now() - datetime.timedelta(days=2)
+        )
+        reconcile_collection_contributor_stats()
+        self.assertEqual(self.rows(), {(None, "alice"): 1})
+
+    def test_refresh_skips_rows_computed_from_newer_snapshot(self):
+        alice = self.user("alice")
+        self.georef(self.img("A"), alice)
+        CollectionContributorStats.objects.update(
+            georeference_count=99,
+            updated_at=timezone.now() + datetime.timedelta(hours=1),
+        )
+        CollectionContributorStats.refresh_for([self.collection.pk])
+        self.assertEqual(self.rows(), {(None, "alice"): 99})
+
+    def test_migration_backfill_matches_refresh(self):
+        self.set_region(self.collection, self.city)
+        alice, bob = self.user("alice"), self.user("bob")
+        self.georef(self.img("A"), alice, n=2)
+        self.georef(self.img("B", collection=self.other), bob)
+        self.aerial_georef(self.img("Aerial", aerial=True), bob)
+        expected = set(
+            CollectionContributorStats.objects.values_list(
+                "collection_id",
+                "region_id",
+                "user_id",
+                "georeference_count",
+                "first_georeferenced_at",
+            )
+        )
+
+        migration = importlib.import_module(
+            "images.migrations.0071_collectioncontributorstats"
+        )
+        CollectionContributorStats.objects.all().delete()
+        with connection.cursor() as cursor:
+            cursor.execute(migration.BACKFILL_COLLECTION_CONTRIBUTOR_STATS_SQL)
+
+        self.assertEqual(
+            set(
+                CollectionContributorStats.objects.values_list(
+                    "collection_id",
+                    "region_id",
+                    "user_id",
+                    "georeference_count",
+                    "first_georeferenced_at",
+                )
+            ),
+            expected,
+        )
+
+
+class TopGeoreferencersTests(ContributorFixturesMixin, TestCase):
+    """The avatar stack on source and collection pages."""
+
+    def top(self, collections=None, region=None, limit=5):
+        ids = [c.pk for c in collections or [self.collection]]
+        return get_top_georeferencers(ids, region, limit=limit)
+
+    def test_ranks_by_georeference_count_including_aerial(self):
+        alice, bob = self.user("alice"), self.user("bob")
+        self.georef(self.img("A"), alice, n=2)
+        self.georef(self.img("B"), bob, n=2)
+        self.aerial_georef(self.img("Aerial", aerial=True), bob)
+
+        result = self.top()
+
+        self.assertEqual([p["name"] for p in result["shown"]], ["bob", "alice"])
+        self.assertEqual([p["count"] for p in result["shown"]], [3, 2])
+        self.assertEqual(
+            result["shown"][0]["url"], reverse("user_profile", args=["bob"])
+        )
+        self.assertEqual(
+            result["shown"][0]["picture_url"], "https://r2.example.com/bob.png"
+        )
+        self.assertEqual(result["more_count"], 0)
+
+    def test_ties_go_to_whoever_started_first(self):
+        alice, bob = self.user("alice"), self.user("bob")
+        self.georef(self.img("A"), bob)
+        self.georef(self.img("B"), alice)
+        self.assertEqual([p["name"] for p in self.top()["shown"]], ["bob", "alice"])
+
+    def test_users_without_pictures_rank_too_and_overflow_becomes_more(self):
+        image = self.img("A")
+        # The top contributor has no picture; they're shown with a stand-in
+        self.georef(image, self.user("nopic", picture=False), n=10)
+        for n in range(6):
+            self.georef(image, self.user(f"u{n}"), n=6 - n)
+        with self.stats_events():
+            # Anonymous submissions aren't anyone's to show or count
+            Georeference.objects.create(
+                image=self.img("B"), point=Point(-77.43, 37.54, srid=4326)
+            )
+
+        result = self.top(limit=5)
+
+        self.assertEqual(
+            [p["name"] for p in result["shown"]], ["nopic", "u0", "u1", "u2", "u3"]
+        )
+        self.assertFalse(result["shown"][0]["picture_url"])
+        self.assertEqual(result["more_count"], 2)  # u4 and u5
+
+    def test_users_without_a_profile_page_become_more(self):
+        image = self.img("A")
+        self.georef(image, User.objects.create_user("no_osm_name"), n=3)
+        self.georef(image, self.user("alice"))
+        result = self.top()
+        self.assertEqual([p["name"] for p in result["shown"]], ["alice"])
+        self.assertEqual(result["more_count"], 1)
+
+    def test_zeroed_rows_are_not_contributors(self):
+        georef = self.georef(self.img("A"), self.user("alice"))
+        with self.stats_events():
+            georef.delete()
+        self.assertEqual(self.top(), {"shown": [], "more_count": 0})
+
+    def test_sums_across_collections(self):
+        alice, bob = self.user("alice"), self.user("bob")
+        self.georef(self.img("A"), alice, n=2)
+        self.georef(self.img("B", collection=self.other), alice, n=2)
+        self.georef(self.img("C", collection=self.other), bob, n=3)
+
+        result = self.top([self.collection, self.other])
+
+        self.assertEqual(
+            [(p["name"], p["count"]) for p in result["shown"]],
+            [("alice", 4), ("bob", 3)],
+        )
+        self.assertEqual([p["name"] for p in self.top()["shown"]], ["alice"])
+
+    def test_region_counts_only_images_in_that_region(self):
+        alice, bob = self.user("alice"), self.user("bob")
+        self.georef(self.img("A", region=self.city), alice)
+        self.georef(self.img("B"), bob, n=2)
+
+        self.assertEqual(
+            [p["name"] for p in self.top(region=self.state)["shown"]], ["alice"]
+        )
+        self.assertEqual([p["name"] for p in self.top()["shown"]], ["bob", "alice"])
+
+    def test_detail_pages_render_stack(self):
+        self.georef(self.img("A"), self.user("alice"))
+        profile_url = reverse("user_profile", args=["alice"])
+
+        for url in (
+            self.source.get_absolute_url(),
+            self.collection.get_absolute_url(),
+        ):
+            with self.subTest(url=url):
+                response = self.client.get(url)
+                self.assertContains(response, "Georeferenced by")
+                self.assertContains(response, f'href="{profile_url}"')
+                self.assertContains(response, 'alice&#10;1 georeference"')
+
+    def test_detail_pages_follow_selected_region(self):
+        self.georef(self.img("A", region=self.city), self.user("alice"))
+        self.georef(self.img("B", region=self.state), self.user("bob"))
+        self.client.cookies[REGION_COOKIE_NAME] = self.city.slug
+
+        response = self.client.get(self.collection.get_absolute_url())
+
+        self.assertContains(response, "alice&#10;")
+        self.assertNotContains(response, "bob&#10;")
+
+    def test_detail_page_draws_stand_in_without_picture(self):
+        self.georef(self.img("A"), self.user("nopic", picture=False))
+        response = self.client.get(self.collection.get_absolute_url())
+        self.assertContains(response, 'class="user-avatar-standin"')
+        self.assertContains(
+            response, f'href="{reverse("user_profile", args=["nopic"])}"'
+        )
+
+    def test_detail_page_with_no_one_to_picture_reads_as_one_phrase(self):
+        self.georef(self.img("A"), User.objects.create_user("no_osm_name"))
+        response = self.client.get(self.collection.get_absolute_url())
+        self.assertContains(response, "Georeferenced by 1 contributor</span>")
+        self.assertNotContains(response, "avatar-stack-label")
+
+    def test_detail_page_without_georeferences_omits_stack(self):
+        self.img("A")
+        response = self.client.get(self.collection.get_absolute_url())
+        self.assertNotContains(response, "Georeferenced by")
+
+    def test_collection_page_query_count_is_flat(self):
+        image = self.img("A")
+        for n in range(8):
+            self.georef(image, self.user(f"u{n}"))
+        with CaptureQueriesContext(connection) as few:
+            self.top()
+        for n in range(8, 30):
+            self.georef(image, self.user(f"u{n}"))
+        with CaptureQueriesContext(connection) as many:
+            self.top()
+        self.assertEqual(len(few), len(many))
+
+
+class UserAvatarTests(ContributorFixturesMixin, TestCase):
+    """The shared avatar partial, in the stack and the image page."""
+
+    def test_viewers_own_picture_never_stands_in_for_a_contributor(self):
+        self.georef(self.img("A"), self.user("nopic", picture=False))
+        self.client.force_login(self.user("viewer"))
+        response = self.client.get(self.collection.get_absolute_url())
+        self.assertContains(response, 'class="user-avatar-standin"')
+        self.assertNotContains(response, "viewer.png")
+
+    def test_image_page_shows_author_picture(self):
+        image = self.img("A")
+        self.georef(image, self.user("alice"))
+        response = self.client.get(image.get_absolute_url())
+        self.assertContains(response, 'src="https://r2.example.com/alice.png"')
+
+    def test_image_page_shows_stand_in_without_picture_or_author(self):
+        image = self.img("A")
+        self.georef(image, self.user("nopic", picture=False))
+        response = self.client.get(image.get_absolute_url())
+        self.assertContains(response, 'class="user-avatar-standin"')
+
+        anonymous = self.img("B")
+        with self.stats_events():
+            Georeference.objects.create(
+                image=anonymous, point=Point(-77.43, 37.54, srid=4326)
+            )
+        response = self.client.get(anonymous.get_absolute_url())
+        self.assertContains(response, 'class="user-avatar-standin"')
+        self.assertContains(response, "Anonymous")
+
+
+class ImageMapDateYearTests(TestCase):
+    """On an image's page, a date-filtered base map (OpenHistoricalMap)
+    starts at the middle of the image's date range."""
+
+    @classmethod
+    def setUpTestData(cls):
+        source = Source.objects.create(
+            name="Map date source",
+            slug="map-date-source",
+            url="https://example.com/map-date",
+            description="",
+        )
+        cls.collection = Collection.objects.create(
+            source=source, name="Map date collection", slug="map-date-collection"
+        )
+
+    def make_image(self, edtf_date=None):
+        return Image.objects.create(
+            collection=self.collection,
+            title="Map date image",
+            permalink="https://img.example.com/map-date.jpg",
+            edtf_date=edtf_date,
+        )
+
+    def test_middle_of_the_date_range(self):
+        self.assertEqual(self.make_image("1920/1930").map_date_year, 1925)
+
+    def test_single_year(self):
+        self.assertEqual(self.make_image("1905").map_date_year, 1905)
+
+    def test_undated_image_has_none(self):
+        self.assertIsNone(self.make_image().map_date_year)
+
+    @override_settings(TIME_SLIDER_MIN_YEAR=1850)
+    def test_kept_within_the_time_slider(self):
+        self.assertEqual(self.make_image("1700/1800").map_date_year, 1850)
+
+    def get_detail_page(self, image):
+        # The page only shows a map for a georeferenced image
+        Georeference.objects.create(
+            image=image,
+            point=Point(-77.43, 37.54, srid=4326),
+            confidence="high",
+            georeferenced_by=User.objects.create_user(f"map_date_{image.id}"),
+        )
+        return self.client.get(reverse("images:image_detail", args=[image.id]))
+
+    def test_detail_page_passes_it_to_the_map(self):
+        response = self.get_detail_page(self.make_image("1940/1950"))
+        self.assertContains(response, "mapDateYear: 1945")
+
+    def test_undated_detail_page_keeps_the_default(self):
+        response = self.get_detail_page(self.make_image())
+        self.assertContains(response, "mapDateYear: null")
+
+
+class DonateRedirectTests(TestCase):
+    def setUp(self):
+        # SiteSettings.load() memoizes the row in the process-local cache,
+        # which outlives any one test and is not rolled back with the
+        # database.
+        cache.clear()
+        self.addCleanup(cache.clear)
+
+    def test_redirects_to_the_configured_donation_page(self):
+        SiteSettings.objects.update_or_create(
+            pk=1, defaults={"donation_url": "https://example.org/give"}
+        )
+        response = self.client.get(reverse("donate"))
+        self.assertRedirects(
+            response,
+            "https://example.org/give",
+            status_code=302,
+            fetch_redirect_response=False,
+        )
+
+    def test_not_found_without_a_donation_page(self):
+        SiteSettings.objects.update_or_create(pk=1, defaults={"donation_url": ""})
+        self.assertEqual(self.client.get(reverse("donate")).status_code, 404)
+
+    def test_bare_path_reaches_the_redirect(self):
+        response = self.client.get("/donate")
+        self.assertRedirects(
+            response, "/donate/", status_code=301, fetch_redirect_response=False
+        )
+
+    def test_homepage_donate_button_uses_the_donation_page(self):
+        SiteSettings.objects.update_or_create(
+            pk=1, defaults={"donation_url": "https://example.org/give"}
+        )
+        response = self.client.get(reverse("home"))
+        self.assertTemplateUsed(response, "partials/global_home_trust.html")
+        self.assertContains(response, 'href="https://example.org/give"')
+        self.assertContains(response, "Donate to Yesterdays")
+
+    def test_homepage_hides_donate_button_without_a_donation_page(self):
+        SiteSettings.objects.update_or_create(pk=1, defaults={"donation_url": ""})
+        response = self.client.get(reverse("home"))
+        self.assertTemplateUsed(response, "partials/global_home_trust.html")
+        self.assertNotContains(response, "Donate to Yesterdays")
+
+
+
+# ---------------------------------------------------------------------------
+# Staged imports (PreCollection): review batches and ordered promotion
+# ---------------------------------------------------------------------------
+
+
+@contextmanager
+def staged_task_mocks():
+    """Mute every Celery task the staged pipeline queues, and expose them."""
+    with (
+        patch("images.tasks.delete_r2_keys.delay") as delete_keys,
+        patch("images.tasks.promote_staged_images.delay") as promote,
+        patch("images.tasks.generate_pre_image_thumbnail.delay") as thumbnail,
+        patch("images.tasks.process_image.apply_async") as process,
+    ):
+        yield SimpleNamespace(
+            delete_keys=delete_keys,
+            promote=promote,
+            thumbnail=thumbnail,
+            process=process,
+        )
+
+
+def fake_r2(fail_on=None):
+    """An R2Uploader stand-in whose copies succeed, except for ``fail_on`` keys."""
+    r2 = Mock()
+
+    def copy(src, dest):
+        if fail_on and src in fail_on:
+            raise RuntimeError(f"copy failed for {src}")
+        return f"https://cdn.test/{dest}"
+
+    r2.copy_object.side_effect = copy
+    return r2
+
+
+class StagedImportTestMixin:
+    @classmethod
+    def setUpTestData(cls):
+        cls.source = Source.objects.create(
+            name="Staging Src", slug="staging-src", url="https://example.com"
+        )
+        cls.collection = Collection.objects.create(
+            source=cls.source,
+            name="Target",
+            slug="target",
+            url="https://example.com/target",
+        )
+        cls.importer = User.objects.create_user(username="osm_9001", is_staff=True)
+        cls.reviewer = User.objects.create_user(username="osm_9002", is_staff=True)
+        cls.other_reviewer = User.objects.create_user(
+            username="osm_9003", is_staff=True
+        )
+        cls.regular = User.objects.create_user(username="osm_9004")
+        cls.pc = PreCollection.objects.create(
+            target_collection=cls.collection, name="Queue A", created_by=cls.importer
+        )
+
+    def stage(self, n, status=PreImage.STATUS_READY, **kwargs):
+        """Create ``n`` staged images in order, as an allocation would."""
+        rows = []
+        for _ in range(n):
+            row = PreImage(
+                pre_collection=self.pc,
+                created_by=self.importer,
+                status=status,
+                original_date="1950",
+                edtf_date="1950",
+                **kwargs,
+            )
+            row.r2_key = f"pre/{row.uuid}.jpg"
+            row.permalink = f"https://cdn.test/{row.r2_key}"
+            rows.append(row)
+        rows = PreImage.objects.bulk_create(rows)
+        for row in rows:
+            PreImage.objects.filter(pk=row.pk).update(
+                title=f"Staged {row.pk}", ref=f"ref-{row.pk}"
+            )
+            row.title, row.ref = f"Staged {row.pk}", f"ref-{row.pk}"
+        return rows
+
+    def promote(self, r2=None, limit=100):
+        with staged_task_mocks(), self.captureOnCommitCallbacks(execute=True):
+            return importing.promote_ready_images(
+                self.collection.id, r2=r2 or fake_r2(), limit=limit, time_budget=60
+            )
+
+    def submit_all(self, batch, decision=True, user=None):
+        ids = batch.images.filter(keep__isnull=True).values_list("id", flat=True)
+        with staged_task_mocks() as tasks, self.captureOnCommitCallbacks(execute=True):
+            result = importing.submit_batch(
+                batch.uuid, user or batch.reviewer, {i: decision for i in ids}
+            )
+        return result, tasks
+
+
+class ReserveBatchTests(StagedImportTestMixin, TestCase):
+    def test_reserves_lowest_ready_undecided_images(self):
+        uploading = self.stage(1, status=PreImage.STATUS_UPLOADING)
+        ready = self.stage(5)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 3)
+        self.assertEqual(
+            list(batch.images.order_by("id").values_list("id", flat=True)),
+            [row.id for row in ready[:3]],
+        )
+        self.assertFalse(batch.images.filter(pk=uploading[0].pk).exists())
+        self.assertEqual(batch.reviewer, self.reviewer)
+
+    def test_resuming_returns_the_same_batch(self):
+        self.stage(5)
+        first = importing.reserve_batch(self.pc, self.reviewer, 2)
+        again = importing.reserve_batch(self.pc, self.reviewer, 2)
+        self.assertEqual(first.pk, again.pk)
+        self.assertEqual(again.images.count(), 2)
+
+    def test_reviewers_get_consecutive_non_overlapping_runs(self):
+        rows = self.stage(4)
+        a = importing.reserve_batch(self.pc, self.reviewer, 2)
+        b = importing.reserve_batch(self.pc, self.other_reviewer, 2)
+        self.assertEqual(
+            set(a.images.values_list("id", flat=True)), {rows[0].id, rows[1].id}
+        )
+        self.assertEqual(
+            set(b.images.values_list("id", flat=True)), {rows[2].id, rows[3].id}
+        )
+
+    def test_expired_batch_images_are_reservable_again(self):
+        rows = self.stage(2)
+        stale = importing.reserve_batch(self.pc, self.reviewer, 2)
+        ReviewBatch.objects.filter(pk=stale.pk).update(
+            expires_at=timezone.now() - datetime.timedelta(minutes=1)
+        )
+        fresh = importing.reserve_batch(self.pc, self.other_reviewer, 5)
+        self.assertEqual(
+            set(fresh.images.values_list("id", flat=True)), {r.id for r in rows}
+        )
+
+    def test_released_batch_images_are_reservable_again(self):
+        self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 2)
+        importing.release_batch(batch.uuid)
+        batch.refresh_from_db()
+        self.assertIsNotNone(batch.released_at)
+        self.assertEqual(batch.images.count(), 0)
+        again = importing.reserve_batch(self.pc, self.other_reviewer, 5)
+        self.assertEqual(again.images.count(), 2)
+
+    def test_nothing_to_reserve(self):
+        self.stage(1, status=PreImage.STATUS_UPLOADING)
+        self.assertIsNone(importing.reserve_batch(self.pc, self.reviewer, 10))
+
+
+class ConcurrentReserveTests(StagedImportTestMixin, TransactionTestCase):
+    """Two reviewers reserving at the same moment never share an image."""
+
+    def setUp(self):
+        self.setUpTestData()
+
+    def test_concurrent_reservations_do_not_overlap(self):
+        self.stage(6)
+        barrier = threading.Barrier(2)
+        batches = {}
+
+        def reserve(user):
+            try:
+                barrier.wait()
+                batch = importing.reserve_batch(self.pc, user, 4)
+                batches[user.pk] = set(batch.images.values_list("id", flat=True))
+            finally:
+                connection.close()
+
+        threads = [
+            threading.Thread(target=reserve, args=(user,))
+            for user in (self.reviewer, self.other_reviewer)
+        ]
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join()
+
+        a, b = batches[self.reviewer.pk], batches[self.other_reviewer.pk]
+        self.assertFalse(a & b)
+        self.assertEqual(len(a | b), 6)
+
+
+class SubmitBatchTests(StagedImportTestMixin, TestCase):
+    def test_keeps_are_queued_and_discards_deleted_and_tombstoned(self):
+        rows = self.stage(3)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 3)
+        decisions = {rows[0].id: True, rows[1].id: False, rows[2].id: True}
+        with staged_task_mocks() as tasks, self.captureOnCommitCallbacks(execute=True):
+            result = importing.submit_batch(batch.uuid, self.reviewer, decisions)
+
+        self.assertEqual((result.kept, result.discarded), (2, 1))
+        kept = PreImage.objects.filter(keep=True)
+        self.assertEqual(set(kept.values_list("id", flat=True)), {rows[0].id, rows[2].id})
+        self.assertEqual(kept.first().decided_by, self.reviewer)
+        self.assertFalse(PreImage.objects.filter(pk=rows[1].pk).exists())
+        tombstone = RejectedPreImage.objects.get()
+        self.assertEqual(tombstone.ref, rows[1].ref)
+        self.assertEqual(tombstone.target_collection, self.collection)
+        tasks.delete_keys.assert_called_once_with(
+            [rows[1].r2_key, f"pre/{rows[1].uuid}.thumb.webp"]
+        )
+        tasks.promote.assert_called_once_with(self.collection.id)
+        batch.refresh_from_db()
+        self.assertIsNotNone(batch.submitted_at)
+
+    def test_decisions_must_cover_exactly_the_batch(self):
+        rows = self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 2)
+        with self.assertRaises(importing.BatchError) as ctx:
+            importing.submit_batch(batch.uuid, self.reviewer, {rows[0].id: True})
+        self.assertEqual(ctx.exception.status, 409)
+        self.assertFalse(PreImage.objects.filter(keep=True).exists())
+
+    def test_only_the_reviewer_can_submit(self):
+        rows = self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        with self.assertRaises(importing.BatchError) as ctx:
+            importing.submit_batch(batch.uuid, self.other_reviewer, {rows[0].id: True})
+        self.assertEqual(ctx.exception.status, 403)
+
+    def test_cannot_submit_twice(self):
+        self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        self.submit_all(batch)
+        with self.assertRaises(importing.BatchError):
+            importing.submit_batch(batch.uuid, self.reviewer, {})
+
+    def test_late_submit_succeeds_when_nobody_took_the_images(self):
+        self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 2)
+        ReviewBatch.objects.filter(pk=batch.pk).update(
+            expires_at=timezone.now() - datetime.timedelta(hours=1)
+        )
+        result, _ = self.submit_all(batch)
+        self.assertEqual(result.kept, 2)
+
+    def test_late_submit_fails_once_images_were_re_reserved(self):
+        rows = self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 2)
+        ReviewBatch.objects.filter(pk=batch.pk).update(
+            expires_at=timezone.now() - datetime.timedelta(hours=1)
+        )
+        importing.reserve_batch(self.pc, self.other_reviewer, 1)
+        with self.assertRaises(importing.BatchError) as ctx:
+            importing.submit_batch(
+                batch.uuid, self.reviewer, {r.id: True for r in rows}
+            )
+        self.assertEqual(ctx.exception.status, 409)
+
+    def test_reports_images_still_ahead_in_the_queue(self):
+        self.stage(2)
+        self.stage(2)
+        importing.reserve_batch(self.pc, self.reviewer, 2)
+        second = importing.reserve_batch(self.pc, self.other_reviewer, 2)
+        result, _ = self.submit_all(second)
+        self.assertEqual(result.waiting_on, 2)
+
+
+class PromotionOrderTests(StagedImportTestMixin, TestCase):
+    def promoted_titles(self):
+        return list(
+            Image.objects.filter(collection=self.collection)
+            .order_by("id")
+            .values_list("title", flat=True)
+        )
+
+    def test_later_batch_waits_for_earlier_batch(self):
+        rows = self.stage(6)
+        first = importing.reserve_batch(self.pc, self.reviewer, 3)
+        second = importing.reserve_batch(self.pc, self.other_reviewer, 3)
+
+        self.submit_all(second)
+        self.assertFalse(self.promote())
+        self.assertEqual(self.promoted_titles(), [])
+        self.assertEqual(PreImage.objects.filter(keep=True).count(), 3)
+
+        self.submit_all(first)
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [row.title for row in rows])
+        self.assertFalse(PreImage.objects.exists())
+
+    def test_discarded_batch_unblocks_the_queue(self):
+        rows = self.stage(4)
+        first = importing.reserve_batch(self.pc, self.reviewer, 2)
+        second = importing.reserve_batch(self.pc, self.other_reviewer, 2)
+        self.submit_all(second)
+        self.submit_all(first, decision=False)
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [row.title for row in rows[2:]])
+
+    def test_a_collection_has_at_most_one_pre_collection(self):
+        with self.assertRaises(IntegrityError), transaction.atomic():
+            PreCollection.objects.create(
+                target_collection=self.collection, name="Queue B"
+            )
+
+    def test_uploading_slot_at_the_head_blocks_promotion(self):
+        slot = self.stage(1, status=PreImage.STATUS_UPLOADING)[0]
+        rows = self.stage(2)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 5)
+        self.submit_all(batch)
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [])
+
+        PreImage.objects.filter(pk=slot.pk).update(
+            upload_expires_at=timezone.now() - datetime.timedelta(minutes=1)
+        )
+        with staged_task_mocks() as tasks, self.captureOnCommitCallbacks(execute=True):
+            cleanup_stale_pre_image_slots()
+        self.assertFalse(PreImage.objects.filter(pk=slot.pk).exists())
+        tasks.promote.assert_called_once_with(self.collection.id)
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [row.title for row in rows])
+
+    def test_promoted_image_carries_its_metadata_and_file(self):
+        row = self.stage(1, rotation=90, mirror="h", description="A street.")[0]
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 1))
+        r2 = fake_r2()
+        self.promote(r2=r2)
+        image = Image.objects.get(collection=self.collection)
+        self.assertEqual(image.title, row.title)
+        self.assertEqual(image.ref, row.ref)
+        self.assertEqual((image.rotation, image.mirror), (90, "h"))
+        self.assertEqual(image.description, "A street.")
+        self.assertEqual(image.edtf_date, "1950")
+        self.assertEqual(
+            image.permalink, f"https://cdn.test/images/{image.id}/original.jpg"
+        )
+        r2.copy_object.assert_called_once_with(
+            row.r2_key, f"images/{image.id}/original.jpg"
+        )
+
+    def test_failed_copy_stops_at_that_image_and_retries_later(self):
+        rows = self.stage(3)
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 3))
+
+        self.promote(r2=fake_r2(fail_on={rows[1].r2_key}))
+        self.assertEqual(self.promoted_titles(), [rows[0].title])
+        failed = PreImage.objects.get(pk=rows[1].pk)
+        self.assertIn("copy failed", failed.promotion_error)
+        self.assertEqual(failed.promotion_attempts, 1)
+        self.assertTrue(PreImage.objects.filter(pk=rows[2].pk).exists())
+
+        with patch("images.tasks.promote_staged_images.delay") as promote:
+            promote_staged_images_sweep()
+        promote.assert_called_once_with(self.collection.id)
+
+        self.promote()
+        self.assertEqual(self.promoted_titles(), [row.title for row in rows])
+
+    def test_chunk_limit_leaves_the_rest_for_the_next_run(self):
+        rows = self.stage(3)
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 3))
+        self.assertTrue(self.promote(limit=2))
+        self.assertEqual(self.promoted_titles(), [r.title for r in rows[:2]])
+        self.assertFalse(self.promote(limit=2))
+        self.assertEqual(self.promoted_titles(), [r.title for r in rows])
+
+    def test_promotion_keeps_collection_stats_current(self):
+        self.stage(2)
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 2))
+        self.promote()
+        self.assertEqual(
+            CollectionStats.objects.get(pk=self.collection.pk).total_images, 2
+        )
+
+    def test_each_promoted_image_queues_one_processing_task(self):
+        self.stage(2)
+        self.submit_all(importing.reserve_batch(self.pc, self.reviewer, 2))
+        with staged_task_mocks() as tasks, self.captureOnCommitCallbacks(execute=True):
+            importing.promote_ready_images(
+                self.collection.id, r2=fake_r2(), limit=10, time_budget=60
+            )
+        self.assertEqual(tasks.process.call_count, 2)
+
+
+class OrphanedPreAssetCleanupTests(StagedImportTestMixin, TestCase):
+    def test_deletes_only_objects_without_a_row(self):
+        row = self.stage(1)[0]
+        orphan = "pre/00000000-0000-0000-0000-000000000000.jpg"
+        with patch("images.tasks.R2Uploader") as uploader_cls:
+            r2 = uploader_cls.return_value
+            r2.iter_keys.return_value = [row.r2_key, row.thumbnail_key, orphan]
+            cleanup_orphaned_pre_assets()
+        r2.delete_files.assert_called_once_with([orphan])
+
+
+class PreCollectionReviewViewTests(StagedImportTestMixin, TestCase):
+    def submit_url(self, batch):
+        return reverse("images:precollection_batch_submit", args=[batch.uuid])
+
+    def test_pages_require_staff(self):
+        self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        for url in (
+            reverse("images:precollection_list"),
+            reverse("images:precollection_batch_review", args=[batch.uuid]),
+        ):
+            self.client.logout()
+            self.assertEqual(self.client.get(url).status_code, 302)
+            self.client.force_login(self.regular)
+            self.assertEqual(self.client.get(url).status_code, 302)
+
+    def test_submit_requires_staff(self):
+        rows = self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        body = json.dumps({"decisions": {str(rows[0].id): "keep"}})
+        resp = self.client.post(self.submit_url(batch), body, content_type="application/json")
+        self.assertEqual(resp.status_code, 401)
+        self.client.force_login(self.regular)
+        resp = self.client.post(self.submit_url(batch), body, content_type="application/json")
+        self.assertEqual(resp.status_code, 403)
+        self.assertFalse(PreImage.objects.filter(keep=True).exists())
+
+    def test_list_shows_queue_counts(self):
+        self.stage(3)
+        self.stage(1, status=PreImage.STATUS_UPLOADING)
+        self.client.force_login(self.reviewer)
+        resp = self.client.get(reverse("images:precollection_list"))
+        self.assertEqual(resp.status_code, 200)
+        self.assertContains(resp, "3 awaiting review")
+        self.assertContains(resp, "1 uploading")
+
+    def test_reserve_review_and_submit(self):
+        rows = self.stage(2)
+        self.client.force_login(self.reviewer)
+        resp = self.client.post(
+            reverse("images:precollection_reserve", args=[self.pc.pk]), {"size": 5}
+        )
+        batch = ReviewBatch.objects.get()
+        self.assertRedirects(
+            resp, reverse("images:precollection_batch_review", args=[batch.uuid])
+        )
+
+        page = self.client.get(resp.url)
+        self.assertEqual(page.status_code, 200)
+        self.assertContains(page, rows[0].title)
+        self.assertFalse(page.context["read_only"])
+
+        body = json.dumps(
+            {"decisions": {str(rows[0].id): "keep", str(rows[1].id): "discard"}}
+        )
+        with staged_task_mocks(), self.captureOnCommitCallbacks(execute=True):
+            resp = self.client.post(
+                self.submit_url(batch), body, content_type="application/json"
+            )
+        self.assertEqual(resp.status_code, 200)
+        self.assertEqual(resp.json()["kept"], 1)
+        self.assertEqual(resp.json()["discarded"], 1)
+
+    def test_submit_rejects_undecided_images(self):
+        rows = self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        self.client.force_login(self.reviewer)
+        body = json.dumps({"decisions": {str(rows[0].id): "maybe"}})
+        resp = self.client.post(self.submit_url(batch), body, content_type="application/json")
+        self.assertEqual(resp.status_code, 400)
+
+    def test_other_staff_see_the_batch_read_only(self):
+        self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        self.client.force_login(self.other_reviewer)
+        page = self.client.get(
+            reverse("images:precollection_batch_review", args=[batch.uuid])
+        )
+        self.assertTrue(page.context["read_only"])
+
+    def test_any_staff_can_release_a_batch(self):
+        self.stage(1)
+        batch = importing.reserve_batch(self.pc, self.reviewer, 1)
+        self.client.force_login(self.other_reviewer)
+        self.client.post(
+            reverse("images:precollection_batch_release", args=[batch.uuid])
+        )
+        batch.refresh_from_db()
+        self.assertIsNotNone(batch.released_at)

@@ -638,11 +638,12 @@ class SubjectAncestor(models.Model):
     """Materialized ``Subject -> WikidataItem`` ancestor relation.
 
     A flat projection of each Subject's category-relevant ancestors, derived
-    from the same graph paths the autocomplete used to traverse on the fly
-    (``P31?/P279*``, ``P1716``, ``P361``, and ``P361`` as a qualifier on any
-    of the Subject's statements). Refreshed per-subject after each Memgraph
-    closure load; query-time aggregation/substring-match runs against this
-    table with proper indexes instead of via graph traversal.
+    from the Memgraph mirror (``P31?/P279*``, ``P1716``, ``P361``, ``P361``
+    as a qualifier on any of the Subject's statements, and ``P149`` along
+    with the broader architectural styles above it). Refreshed per-subject
+    after each Memgraph closure load; query-time aggregation/substring-match
+    runs against this table with proper indexes instead of via graph
+    traversal.
     """
 
     subject = models.ForeignKey(

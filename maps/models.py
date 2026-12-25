@@ -4,8 +4,20 @@ from django.contrib.gis.db import models as gis_models
 from django.core.exceptions import ValidationError
 from django.core.validators import MaxValueValidator
 from django.db import models
+from django.db.models import Func
 from django.urls import reverse
 from django.utils.text import slugify
+
+# MapLibre substitutes each tile's EPSG:3857 bounds for this token.
+BBOX_PLACEHOLDER = "{bbox-epsg-3857}"
+
+# Frontend handlers for images a MapLibre style asks for at runtime (its
+# "styleimagemissing" events). Each key must match an entry in
+# assets/js/components/layer_control/image_handlers/index.ts.
+IMAGE_HANDLER_CHOICES = [
+    ("", "None"),
+    ("americana", "OpenStreetMap Americana (route shields and POI icons)"),
+]
 
 
 def validate_layer_polygon(polygon):
@@ -80,6 +92,25 @@ class MapLayer(models.Model):
     url = models.URLField(
         help_text="URL to the tile source (PMTiles file or XYZ endpoint)"
     )
+    image_handler = models.CharField(
+        max_length=32,
+        blank=True,
+        default="",
+        choices=IMAGE_HANDLER_CHOICES,
+        help_text=(
+            "Draws images the style generates at runtime instead of loading "
+            "them from its sprite, such as route shields. Only applies to "
+            "MapLibre Style layers."
+        ),
+    )
+    date_filtered = models.BooleanField(
+        default=False,
+        help_text=(
+            "Time-enabled style, such as OpenHistoricalMap: its features are "
+            "filtered to the map date chosen on the time slider. Only applies "
+            "to MapLibre Style layers."
+        ),
+    )
     source_link = models.URLField(
         blank=True, help_text="Optional URL to the source of this map layer"
     )
@@ -116,6 +147,22 @@ class MapLayer(models.Model):
         blank=True,
         validators=[validate_layer_polygon],
         help_text="Geographic extent of this collection layer. Global layers have no extent.",
+    )
+    # The footprint's area in square metres on the spheroid, which the Layer
+    # Index uses to list overlapping layers smallest first. Postgres keeps it
+    # in step with ``polygon`` on every write, so tiles needn't compute it.
+    polygon_area = models.GeneratedField(
+        expression=Func(
+            Func(
+                "polygon",
+                function="geography",
+                output_field=gis_models.PolygonField(geography=True),
+            ),
+            function="ST_Area",
+            output_field=models.FloatField(),
+        ),
+        output_field=models.FloatField(),
+        db_persist=True,
     )
     min_zoom = models.PositiveSmallIntegerField(
         null=True,
@@ -222,6 +269,24 @@ class MapLayer(models.Model):
                     }
                 )
 
+        if self.image_handler and self.type != "style":
+            raise ValidationError(
+                {
+                    "image_handler": (
+                        "Image handlers only apply to MapLibre Style layers."
+                    )
+                }
+            )
+
+        if self.date_filtered and self.type != "style":
+            raise ValidationError(
+                {
+                    "date_filtered": (
+                        "Date filtering only applies to MapLibre Style layers."
+                    )
+                }
+            )
+
         url_error = self.url_shape_error(self.type, self.url)
         if url_error:
             raise ValidationError({"url": url_error})
@@ -236,11 +301,17 @@ class MapLayer(models.Model):
         if not url:
             return None
         if layer_type == "xyz":
+            # MapLibre fills either tile coordinates or the tile's Web Mercator
+            # bounds; the latter suits WMS and ArcGIS exportImage endpoints.
+            if BBOX_PLACEHOLDER in url:
+                return None
             missing = [p for p in ("{z}", "{x}", "{y}") if p not in url]
             if missing:
                 return (
                     "XYZ tile URLs must contain the {z}, {x} and {y} placeholders "
-                    f"(missing {', '.join(missing)})."
+                    f"(missing {', '.join(missing)}), or a {BBOX_PLACEHOLDER} "
+                    "placeholder for bounding-box endpoints such as WMS or "
+                    "ArcGIS exportImage."
                 )
         elif layer_type == "pmtiles":
             if not url.endswith(".pmtiles"):
@@ -249,7 +320,7 @@ class MapLayer(models.Model):
                     "are added automatically."
                 )
         elif layer_type == "style":
-            if "{z}" in url:
+            if "{z}" in url or BBOX_PLACEHOLDER in url:
                 return (
                     "MapLibre Style URLs must point at a style document, "
                     "not a tile template."

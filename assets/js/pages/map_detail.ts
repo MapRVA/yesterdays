@@ -5,6 +5,7 @@ import "../../styles/pages/map-detail.css";
 import "maplibre-gl/dist/maplibre-gl.css";
 
 import maplibregl from "maplibre-gl";
+import { ATTRIBUTION_CONTROL_OPTIONS } from "../components/map_display/attribution";
 import {
   onColorSchemeChange,
   protomapsStyleUrl,
@@ -16,7 +17,6 @@ import {
 import "../components/map_display/pmtiles_protocol";
 import { initialMapView } from "../constants/map";
 
-const PREVIEW_ZOOM = 13;
 const COPIED_REVERT_MS = 1500;
 
 // The source link is labelled with the bare hostname rather than the full URL.
@@ -74,8 +74,12 @@ document.addEventListener("DOMContentLoaded", () => {
 
   const map = new maplibregl.Map({
     container,
+    attributionControl: ATTRIBUTION_CONTROL_OPTIONS,
     style: isStyleLayer ? layer.url : protomapsStyleUrl(),
-    ...initialMapView({ zoom: PREVIEW_ZOOM }),
+    // Frame the layer's extent; Global layers fall back to the region.
+    ...initialMapView(
+      layer.bounds ? { bounds: layer.bounds, maxZoom: 16 } : {},
+    ),
   });
 
   map.addControl(new maplibregl.NavigationControl());

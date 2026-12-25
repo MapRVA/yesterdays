@@ -3,6 +3,7 @@ import json
 from django import forms
 from django.contrib import admin, messages
 from django.contrib.auth.models import User
+from django.db import transaction
 from django.http import HttpResponseRedirect, JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.template.loader import render_to_string
@@ -13,6 +14,7 @@ from django.utils.html import format_html
 from activity.models import CollectionIntroduction
 from yesterdays.views import HOME_SUBJECT_LABEL_LIMIT
 
+from . import importing
 from .models import (
     AerialGeoreference,
     AerialGeoreferenceValidation,
@@ -25,6 +27,8 @@ from .models import (
     License,
     PreCollection,
     PreImage,
+    RejectedPreImage,
+    ReviewBatch,
     SiteSettings,
     Source,
     SubjectMapping,
@@ -343,229 +347,222 @@ class CollectionAdmin(admin.ModelAdmin):
 
 @admin.register(PreCollection)
 class PreCollectionAdmin(admin.ModelAdmin):
+    """Staged-import queues. Review happens on the site, not here."""
+
     list_display = (
         "name",
-        "source",
-        "complete",
-        "url",
+        "target_collection",
+        "created_by",
         "created_at",
-        "image_count",
-        "reviewed_count",
-        "label_precollection_button",
+        "uploading",
+        "awaiting_review",
+        "queued",
+        "review_link",
     )
-    list_filter = ("complete", "source", "created_at")
-    search_fields = ("name", "description", "source__name")
-    readonly_fields = ("created_at", "updated_at")
+    list_filter = ("target_collection__source",)
+    search_fields = ("name", "description", "target_collection__name")
+    autocomplete_fields = ("target_collection",)
+    readonly_fields = ("created_by", "created_at", "updated_at")
 
-    def get_urls(self):
-        urls = super().get_urls()
-        custom_urls = [
-            path(
-                "<int:precollection_id>/label/",
-                self.admin_site.admin_view(self.label_precollection),
-                name="images_precollection_label",
-            ),
-            path(
-                "<int:precollection_id>/label/update/",
-                self.admin_site.admin_view(self.update_preimage_label),
-                name="images_precollection_update_label",
-            ),
-            path(
-                "<int:precollection_id>/mark-complete/",
-                self.admin_site.admin_view(self.mark_complete),
-                name="images_precollection_mark_complete",
-            ),
-        ]
-        return custom_urls + urls
+    def get_queryset(self, request):
+        return importing.annotate_queue_counts(
+            super()
+            .get_queryset(request)
+            .select_related("target_collection", "created_by")
+        )
 
-    def image_count(self, obj):
-        return obj.images.count()
+    @admin.display(description="Uploading")
+    def uploading(self, obj):
+        return obj.uploading_count
 
-    image_count.short_description = "Images"
+    @admin.display(description="Awaiting review")
+    def awaiting_review(self, obj):
+        return obj.awaiting_review_count + obj.reserved_count
 
-    def reviewed_count(self, obj):
-        return obj.images.filter(keep__isnull=False).count()
+    @admin.display(description="Queued for import")
+    def queued(self, obj):
+        return obj.queued_count
 
-    reviewed_count.short_description = "Reviewed"
+    @admin.display(description="")
+    def review_link(self, obj):
+        return format_html('<a href="{}">Review on site</a>', obj.get_absolute_url())
 
-    def label_precollection_button(self, obj):
-        if obj.complete:
-            return format_html(
-                '<span style="color: #28a745; font-weight: bold;">✓ Complete</span>'
+    def save_model(self, request, obj, form, change):
+        if not change and obj.created_by is None:
+            obj.created_by = request.user
+        super().save_model(request, obj, form, change)
+
+    # Deleting goes through delete_pre_images so the staged files in R2 go
+    # too; cascades alone would leave them for the nightly orphan sweep.
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            importing.delete_pre_images(obj.images.all())
+            super().delete_model(request, obj)
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic():
+            importing.delete_pre_images(
+                PreImage.objects.filter(pre_collection__in=queryset)
             )
-        else:
-            url = reverse("admin:images_precollection_label", args=[obj.pk])
-            return format_html('<a class="button" href="{}">Review Images</a>', url)
-
-    label_precollection_button.short_description = "Actions"
-
-    def label_precollection(self, request, precollection_id):
-        precollection = get_object_or_404(PreCollection, id=precollection_id)
-        # Exclude images that have already been imported
-        images = precollection.images.filter(imported=False).order_by("id")
-
-        # Calculate counts
-        reviewed_count = images.filter(keep__isnull=False).count()
-        keep_count = images.filter(keep=True).count()
-        discard_count = images.filter(keep=False).count()
-
-        # Serialize image data for JavaScript
-        image_data = []
-        for image in images:
-            image_data.append(
-                {
-                    "id": image.id,
-                    "title": image.title,
-                    "permalink": image.display_permalink,
-                    "description": image.description,
-                    "date_display": image.date_display,
-                    "keep": image.keep,
-                    "absolute_url": image.get_absolute_url(),
-                }
-            )
-
-        context = {
-            "precollection": precollection,
-            "images": images,
-            "reviewed_count": reviewed_count,
-            "keep_count": keep_count,
-            "discard_count": discard_count,
-            "image_data_json": json.dumps(image_data),
-            "title": f"Review Pre-Collection: {precollection.name}",
-        }
-
-        return render(request, "admin/images/precollection_label.html", context)
-
-    def update_preimage_label(self, request, precollection_id):
-        if request.method != "POST":
-            return JsonResponse({"error": "POST required"}, status=400)
-
-        image_id = request.POST.get("image_id")
-        keep_value = request.POST.get("keep")
-
-        try:
-            image = get_object_or_404(
-                PreImage, id=image_id, collection_id=precollection_id
-            )
-
-            if keep_value == "null":
-                image.keep = None
-            elif keep_value == "true":
-                image.keep = True
-            elif keep_value == "false":
-                image.keep = False
-            else:
-                return JsonResponse({"error": "Invalid keep value"}, status=400)
-
-            image.save(update_fields=["keep"])
-
-            return JsonResponse({"success": True})
-        except Exception as e:
-            return JsonResponse({"error": str(e)}, status=400)
-
-    def mark_complete(self, request, precollection_id):
-        if request.method != "POST":
-            return JsonResponse({"error": "POST required"}, status=400)
-
-        try:
-            precollection = get_object_or_404(PreCollection, id=precollection_id)
-            precollection.complete = True
-            precollection.full_clean()  # This will trigger validation
-            precollection.save(update_fields=["complete"])
-
-            return JsonResponse({"success": True})
-        except Exception as e:
-            return JsonResponse({"error": str(e)}, status=400)
+            super().delete_queryset(request, queryset)
 
 
 @admin.register(PreImage)
 class PreImageAdmin(admin.ModelAdmin):
     list_display = (
-        "title_or_id",
-        "collection",
-        "date_display",
-        "edtf_date",
+        "title_or_uuid",
+        "pre_collection",
+        "status",
         "keep",
+        "has_error",
+        "created_at",
     )
-    list_filter = ("keep", "collection__source")
-    search_fields = ("title", "description", "collection__name")
-    readonly_fields = ("created_at", "updated_at")
-
-    def get_form(self, request, obj=None, **kwargs):
-        form = super().get_form(request, obj, **kwargs)
-        # Make nullable fields not required in admin form
-        nullable_fields = [
-            "description",
-            "creator",
-            "ref",
-            "original_date",
-            "edtf_date",
-            "keep",
-        ]
-        for field_name in nullable_fields:
-            if field_name in form.base_fields:
-                form.base_fields[field_name].required = False
-        return form
-
-    def save_model(self, request, obj, form, change):
-        # Convert empty strings to None for nullable fields
-        nullable_fields = [
-            "description",
-            "creator",
-            "ref",
-            "original_date",
-            "edtf_date",
-        ]
-        for field_name in nullable_fields:
-            if hasattr(obj, field_name) and getattr(obj, field_name) == "":
-                setattr(obj, field_name, None)
-        super().save_model(request, obj, form, change)
-
+    list_filter = ("status", "keep", "pre_collection")
+    search_fields = ("title", "description", "ref", "uuid")
+    raw_id_fields = ("batch",)
+    readonly_fields = (
+        "uuid",
+        "pre_collection",
+        "status",
+        "upload_expires_at",
+        "created_by",
+        "content_type",
+        "r2_key",
+        "permalink",
+        "thumbnail",
+        "subject_ids",
+        "batch",
+        "keep",
+        "decided_by",
+        "decided_at",
+        "promotion_error",
+        "promotion_attempts",
+        "created_at",
+        "updated_at",
+    )
     fieldsets = (
         (
-            "Basic Information",
+            "Metadata",
             {
                 "fields": (
-                    "collection",
                     "title",
                     "creator",
-                    "permalink",
                     "description",
                     "ref",
+                    "original_url",
+                    "license",
+                    "original_date",
+                    "edtf_date",
+                    "rotation",
+                    "mirror",
+                    "subject_ids",
+                    "source_point",
                 )
             },
         ),
         (
-            "License Information",
-            {"fields": ("license",)},
-        ),
-        (
-            "Date Information",
+            "Staging",
             {
-                "fields": ("original_date", "edtf_date"),
-                "description": "Leave fields blank if date information is not available",
+                "fields": (
+                    "uuid",
+                    "pre_collection",
+                    "status",
+                    "upload_expires_at",
+                    "created_by",
+                    "content_type",
+                    "r2_key",
+                    "permalink",
+                    "thumbnail",
+                )
             },
         ),
         (
             "Review",
             {
-                "fields": ("keep",),
-                "description": "Whether to keep this image for the main collection",
+                "fields": (
+                    "batch",
+                    "keep",
+                    "decided_by",
+                    "decided_at",
+                    "promotion_error",
+                    "promotion_attempts",
+                )
             },
         ),
         (
             "System Information",
-            {
-                "fields": ("created_at", "updated_at"),
-                "classes": ("collapse",),
-            },
+            {"fields": ("created_at", "updated_at"), "classes": ("collapse",)},
         ),
     )
 
-    def title_or_id(self, obj):
-        return obj.title if obj.title else f"PreImage {obj.id}"
+    @admin.display(description="Title")
+    def title_or_uuid(self, obj):
+        return obj.title or f"PreImage {obj.uuid}"
 
-    title_or_id.short_description = "Title/ID"
+    @admin.display(boolean=True, description="Error")
+    def has_error(self, obj):
+        return bool(obj.promotion_error)
+
+    def delete_model(self, request, obj):
+        with transaction.atomic():
+            importing.delete_pre_images(PreImage.objects.filter(pk=obj.pk))
+
+    def delete_queryset(self, request, queryset):
+        with transaction.atomic():
+            importing.delete_pre_images(queryset)
+
+
+@admin.register(ReviewBatch)
+class ReviewBatchAdmin(admin.ModelAdmin):
+    list_display = (
+        "uuid",
+        "pre_collection",
+        "reviewer",
+        "created_at",
+        "expires_at",
+        "submitted_at",
+        "released_at",
+    )
+    list_filter = ("pre_collection",)
+    readonly_fields = (
+        "uuid",
+        "pre_collection",
+        "reviewer",
+        "created_at",
+        "expires_at",
+        "submitted_at",
+        "released_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(RejectedPreImage)
+class RejectedPreImageAdmin(admin.ModelAdmin):
+    """Tombstones of discarded staged images; delete one to allow a re-import."""
+
+    list_display = (
+        "title",
+        "ref",
+        "original_url",
+        "target_collection",
+        "rejected_by",
+        "rejected_at",
+    )
+    list_filter = ("target_collection",)
+    search_fields = ("title", "ref", "original_url")
+    readonly_fields = (
+        "target_collection",
+        "ref",
+        "original_url",
+        "title",
+        "rejected_by",
+        "rejected_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
 
 
 @admin.register(Image)
@@ -1316,26 +1313,10 @@ class SiteSettingsAdmin(admin.ModelAdmin):
             },
         ),
         (
-            "Default Map View",
+            "Donations",
             {
-                "fields": (
-                    "default_map_longitude",
-                    "default_map_latitude",
-                    "default_map_zoom",
-                ),
-                "description": "Default center and zoom level for maps across the site",
-            },
-        ),
-        (
-            "Default Search Bounding Box",
-            {
-                "fields": (
-                    "default_search_bbox_west",
-                    "default_search_bbox_south",
-                    "default_search_bbox_east",
-                    "default_search_bbox_north",
-                ),
-                "description": "Default bounding box used by the geocoder and other location-based search features",
+                "fields": ("donation_url",),
+                "description": "Where /donate sends visitors",
             },
         ),
         (

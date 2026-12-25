@@ -205,6 +205,7 @@
             </div>
         </div>
 
+        {{ timeline|json_script:"entry-timeline" }}
         <script>
             function entryForm() {
                 return {
@@ -214,7 +215,7 @@
                     dirty: false,
                     alreadyApproved: {{ already_approved|yesno:"true,false" }},
                     entryUuid: '{{ entry.uuid }}',
-                    timeline: {{ timeline_json|safe }},
+                    timeline: JSON.parse(document.getElementById('entry-timeline').textContent),
                     commentText: '',
                     commentSubmitting: false,
                     commentUrl: '{% if request.user.is_authenticated %}{% url "directories:add_entry_comment" entry_uuid=entry.uuid %}{% endif %}',

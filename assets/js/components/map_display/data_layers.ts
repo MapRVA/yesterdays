@@ -2,13 +2,20 @@ import type { ExpressionSpecification } from "maplibre-gl";
 import {
   detailCircleLayer,
   directionSymbolLayer,
-  heatmapCircleLayer,
+  heatmapLayer,
   simpleCircleLayer,
   simpleDirectionSymbolLayer,
   type ImagePointLayerOptions,
 } from "./image_point_layers";
 import { DIRECTION_SPRITE_ID, LAYER_IDS, SOURCE_IDS } from "./layer_ids";
 import type { MapDisplayContext } from "./types";
+
+// Low-zoom image tiles are clustered; `points=1` asks for every image instead.
+// Plain string concatenation, since the template's {z}/{x}/{y} must not be
+// URL-encoded.
+export function withPointsParam(tilesUrl: string): string {
+  return tilesUrl + (tilesUrl.includes("?") ? "&" : "?") + "points=1";
+}
 
 // Reusable function to add all image/overlay sources and layers to the map.
 // Called on initial load and after style swaps to restore layers.
@@ -45,6 +52,14 @@ export async function setupMapDataLayers(ctx: MapDisplayContext): Promise<void> 
       minzoom: 0,
       maxzoom: 14,
     });
+    // MapLibre only loads a source while one of its layers is visible, so
+    // this costs nothing until the simple style is switched on.
+    map.addSource(SOURCE_IDS.imagePoints, {
+      type: "vector",
+      tiles: [withPointsParam(tilesUrl)],
+      minzoom: 0,
+      maxzoom: 14,
+    });
 
     // Start hidden if in showOtherImages mode (toggle controls visibility)
     const initialVisibility = showOtherImages ? "none" : "visible";
@@ -63,8 +78,8 @@ export async function setupMapDataLayers(ctx: MapDisplayContext): Promise<void> 
       visibility: initialVisibility,
     };
 
-    // Add blurred background circles (heatmap effect, fades out at higher zoom)
-    map.addLayer(heatmapCircleLayer(LAYER_IDS.imageHeatmap, layerOptions));
+    // Add density heatmap (underneath the direction markers and detail circles)
+    map.addLayer(heatmapLayer(LAYER_IDS.imageHeatmap, layerOptions));
 
     // Add direction markers (fade in at higher zoom, rendered under circles)
     if (map.hasImage(DIRECTION_SPRITE_ID)) {
@@ -77,7 +92,11 @@ export async function setupMapDataLayers(ctx: MapDisplayContext): Promise<void> 
     map.addLayer(detailCircleLayer(LAYER_IDS.imageCircles, layerOptions));
 
     // === Simple style layers (hidden by default) ===
-    const simpleLayerOptions = { ...layerOptions, visibility: "none" as const };
+    const simpleLayerOptions = {
+      ...layerOptions,
+      source: SOURCE_IDS.imagePoints,
+      visibility: "none" as const,
+    };
 
     // Add simple direction markers (rendered under simple circles)
     if (map.hasImage(DIRECTION_SPRITE_ID)) {
@@ -186,20 +205,9 @@ export async function setupMapDataLayers(ctx: MapDisplayContext): Promise<void> 
     });
   }
 
-  // Restore visibility, display style, and point size from LayerControl state
+  // Restore visibility (including the "Show Other Images" checkbox, which
+  // the layer control checks), display style, and point size
   if (ctx.layerControl) {
     ctx.layerControl.applyImageLayerState();
-  }
-
-  // When "Show Other Images" toggle controls visibility, re-hide layers
-  // unless the toggle checkbox is currently checked (applyImageLayerState
-  // above doesn't know about the separate toggle and would make them visible).
-  if (showOtherImages && imageId) {
-    const toggle = document.getElementById(
-      "show-other-images-toggle",
-    ) as HTMLInputElement | null;
-    if (!toggle || !toggle.checked) {
-      window.toggleOtherImages?.(false);
-    }
   }
 }

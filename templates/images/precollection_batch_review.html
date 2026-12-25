@@ -1,0 +1,147 @@
+{% extends 'base.html' %}
+{% load django_vite %}
+
+{% block title %}Review {{ pre_collection.name }} – Yesterdays{% endblock %}
+
+{% block content %}
+{{ review_config|json_script:"precollection-review-config" }}
+
+<div x-data="precollectionReview" class="precollection-review">
+    <nav aria-label="breadcrumb" class="mb-3">
+        <ol class="breadcrumb">
+            <li class="breadcrumb-item"><a href="{% url 'images:precollection_list' %}">PreCollection Review</a></li>
+            <li class="breadcrumb-item active" aria-current="page">{{ pre_collection.name }}</li>
+        </ol>
+    </nav>
+
+    <div class="d-flex flex-wrap justify-content-between align-items-start gap-3 mb-3">
+        <div>
+            <h1 class="h3 mb-1">Review: {{ pre_collection.name }}</h1>
+            <div class="small text-muted">
+                {{ image_count }} image{{ image_count|pluralize }} bound for
+                {{ pre_collection.target_collection.source.name }} – {{ pre_collection.target_collection.name }}
+                · reserved by {{ batch.reviewer.get_display_name }}
+                · <span x-text="timeLeftLabel"></span>
+            </div>
+        </div>
+
+        {% if not read_only %}
+        <div class="d-flex flex-wrap gap-2">
+            <button type="button" class="btn btn-outline-success btn-sm" @click="markRemaining('keep')" :disabled="undecidedCount === 0">
+                Mark remaining keep
+            </button>
+            <button type="button" class="btn btn-outline-danger btn-sm" @click="markRemaining('discard')" :disabled="undecidedCount === 0">
+                Mark remaining discard
+            </button>
+            <button type="button" class="btn btn-outline-secondary btn-sm" @click="clearAll()">Clear all</button>
+        </div>
+        {% endif %}
+    </div>
+
+    {% if read_only %}
+    <div class="alert alert-info">
+        This batch is reserved by {{ batch.reviewer.get_display_name }}. You can look, but only they can submit it.
+    </div>
+    {% endif %}
+    {% if expired %}
+    <div class="alert alert-warning">
+        This reservation has expired. It can still be submitted as long as nobody else has reserved these images in the meantime.
+    </div>
+    {% endif %}
+
+    <div class="review-toolbar sticky-top bg-body border-bottom py-2 mb-3 d-flex flex-wrap align-items-center gap-3">
+        <span class="badge text-bg-success" x-text="`${keepCount} keep`"></span>
+        <span class="badge text-bg-danger" x-text="`${discardCount} discard`"></span>
+        <span class="badge text-bg-secondary" x-text="`${undecidedCount} undecided`"></span>
+        <span class="small text-muted d-none d-lg-inline">
+            Keys: arrows move · <kbd>K</kbd>/<kbd>1</kbd> keep · <kbd>D</kbd>/<kbd>2</kbd> discard · <kbd>U</kbd>/<kbd>3</kbd> clear · <kbd>Enter</kbd> enlarge
+        </span>
+        {% if not read_only %}
+        <button type="button" class="btn btn-primary ms-auto" @click="submit()" :disabled="!allDecided || submitting">
+            <span x-show="!submitting">Submit decisions</span>
+            <span x-show="submitting" x-cloak>Submitting…</span>
+        </button>
+        {% endif %}
+    </div>
+
+    <div class="alert alert-danger" x-show="error" x-cloak x-text="error"></div>
+
+    <div class="row g-3" id="precollection-review-grid">
+        <template x-for="(image, index) in images" :key="image.id">
+            <div class="col-6 col-md-4 col-lg-3 col-xxl-2">
+                <div class="card h-100 review-card" :id="`pi-card-${image.id}`"
+                     :class="{
+                        'review-keep': decisions[image.id] === 'keep',
+                        'review-discard': decisions[image.id] === 'discard',
+                        'review-focus': index === focus,
+                     }"
+                     @click="focus = index">
+                    <button type="button" class="review-thumb border-0 p-0 bg-body-tertiary" @click="openLightbox(index)"
+                            :aria-label="`Enlarge ${image.title || 'image'}`">
+                        <img :src="image.thumbnail" loading="lazy" alt="">
+                    </button>
+                    <div class="card-body p-2 small">
+                        <div class="fw-semibold text-truncate" :title="image.title" x-text="image.title || '(untitled)'"></div>
+                        <div class="text-muted text-truncate" x-text="image.date || 'Unknown date'"></div>
+                    </div>
+                    {% if not read_only %}
+                    <div class="card-footer p-2 d-flex gap-2">
+                        <button type="button" class="btn btn-sm flex-fill"
+                                :class="decisions[image.id] === 'keep' ? 'btn-success' : 'btn-outline-success'"
+                                @click.stop="decide(image.id, 'keep')">Keep</button>
+                        <button type="button" class="btn btn-sm flex-fill"
+                                :class="decisions[image.id] === 'discard' ? 'btn-danger' : 'btn-outline-danger'"
+                                @click.stop="decide(image.id, 'discard')">Discard</button>
+                    </div>
+                    {% endif %}
+                </div>
+            </div>
+        </template>
+    </div>
+
+    <div class="review-lightbox" x-show="lightboxOpen" x-cloak x-transition.opacity
+         @click.self="closeLightbox()" role="dialog" aria-modal="true">
+        <template x-if="current">
+            <div class="review-lightbox-inner bg-body rounded shadow">
+                <div class="review-lightbox-image">
+                    <img :src="current.permalink" alt="">
+                </div>
+                <div class="review-lightbox-meta p-3 small">
+                    <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                        <h2 class="h6 mb-0" x-text="current.title || '(untitled)'"></h2>
+                        <button type="button" class="btn-close" aria-label="Close" @click="closeLightbox()"></button>
+                    </div>
+                    <div class="text-muted mb-2" x-text="`${focus + 1} of ${images.length}`"></div>
+                    <dl class="mb-2">
+                        <dt>Date</dt><dd x-text="current.date || 'Unknown'"></dd>
+                        <template x-if="current.creator"><div><dt>Creator</dt><dd x-text="current.creator"></dd></div></template>
+                        <template x-if="current.ref"><div><dt>Reference</dt><dd x-text="current.ref"></dd></div></template>
+                        <template x-if="current.originalUrl">
+                            <div><dt>Source</dt><dd><a :href="current.originalUrl" target="_blank" rel="noopener" class="text-break" x-text="current.originalUrl"></a></dd></div>
+                        </template>
+                    </dl>
+                    <p class="review-description" x-show="current.description" x-text="current.description"></p>
+                    {% if not read_only %}
+                    <div class="d-flex gap-2">
+                        <button type="button" class="btn btn-sm flex-fill"
+                                :class="decisions[current.id] === 'keep' ? 'btn-success' : 'btn-outline-success'"
+                                @click="decide(current.id, 'keep')">Keep</button>
+                        <button type="button" class="btn btn-sm flex-fill"
+                                :class="decisions[current.id] === 'discard' ? 'btn-danger' : 'btn-outline-danger'"
+                                @click="decide(current.id, 'discard')">Discard</button>
+                    </div>
+                    {% endif %}
+                    <div class="d-flex justify-content-between mt-2">
+                        <button type="button" class="btn btn-sm btn-outline-secondary" @click="move(-1)" :disabled="focus === 0">← Previous</button>
+                        <button type="button" class="btn btn-sm btn-outline-secondary" @click="move(1)" :disabled="focus === images.length - 1">Next →</button>
+                    </div>
+                </div>
+            </div>
+        </template>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+{% vite_asset 'assets/js/pages/precollection_review.ts' %}
+{% endblock %}

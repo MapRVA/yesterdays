@@ -17,7 +17,7 @@
         <nav aria-label="breadcrumb" class="mb-4">
             <ol class="breadcrumb">
                 <li class="breadcrumb-item"><a href="{% url 'home' %}">Home</a></li>
-                <li class="breadcrumb-item"><a href="{% url 'maps:browse_maps' %}">Map Layers</a></li>
+                <li class="breadcrumb-item"><a href="{% url 'maps:browse_maps' %}">Layer Index</a></li>
                 <li class="breadcrumb-item">{{ layer.collection.name }}</li>
                 <li class="breadcrumb-item active">{{ layer.name }}</li>
             </ol>
@@ -100,7 +100,8 @@
         name: "{{ layer.name|escapejs }}",
         type: "{{ layer.type }}",
         url: "{{ layer.url|escapejs }}",
-        attribution: "{{ layer.attribution|escapejs }}"
+        attribution: "{{ layer.attribution|escapejs }}",
+        bounds: {% if layer_bounds %}{{ layer_bounds }}{% else %}null{% endif %}
     };
 </script>
 {% vite_asset 'assets/js/pages/map_detail.ts' %}

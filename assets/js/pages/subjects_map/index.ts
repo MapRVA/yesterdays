@@ -1,22 +1,23 @@
 // Entry point for the standalone subjects map (templates/subjects/subjects_map.html).
-// Subject geometries come from the osm_elements vector tiles; hovering or
-// tapping one reveals it in the info card handled by ./panel.
+// Subject geometries come from the osm_elements vector tiles; zoomed out
+// further, each subject is a single point, clustered. Hovering or tapping a
+// subject reveals it in the info card handled by ./panel.
 import "../../../styles/pages/subjects-map.css";
 import "maplibre-gl/dist/maplibre-gl.css";
 
 import maplibregl from "maplibre-gl";
+import { ATTRIBUTION_CONTROL_OPTIONS } from "../../components/map_display/attribution";
 import {
   onColorSchemeChange,
   protomapsStyleUrl,
 } from "../../components/map_display/basemap";
 import { primaryColor } from "../../components/map_display/colors";
+import { withPointsParam } from "../../components/map_display/data_layers";
 import { initialMapView } from "../../constants/map";
 import { registerSubjectInteractions } from "./interactions";
 import { addCustomLayers } from "./layers";
 import { registerSubjectPanel } from "./panel";
 import type { SubjectsMapUrls } from "./types";
-
-const INITIAL_ZOOM = 13;
 
 registerSubjectPanel();
 
@@ -34,15 +35,21 @@ document.addEventListener("DOMContentLoaded", () => {
   if (!wrapper || !container) return;
 
   const urls: SubjectsMapUrls = {
-    imageTiles: toTileTemplate(wrapper.dataset.tilesUrl ?? ""),
+    // Every image, not low-zoom clusters: highlighting matches image ids.
+    imageTiles: withPointsParam(toTileTemplate(wrapper.dataset.tilesUrl ?? "")),
     osmElementTiles: toTileTemplate(wrapper.dataset.osmElementsUrl ?? ""),
     osmElementMinZoom: Number(wrapper.dataset.osmElementsMinZoom ?? 0),
+    subjectPoints: new URL(
+      wrapper.dataset.subjectPointsUrl ?? "",
+      window.location.origin,
+    ).href,
   };
 
   const map = new maplibregl.Map({
     container,
+    attributionControl: ATTRIBUTION_CONTROL_OPTIONS,
     style: protomapsStyleUrl(),
-    ...initialMapView({ zoom: INITIAL_ZOOM }),
+    ...initialMapView(),
   });
 
   // Take the wrapper rather than the map container fullscreen so the info

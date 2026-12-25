@@ -22,22 +22,26 @@ from PIL import Image as PILImage
 
 from yesterdays.iiif import generate_and_upload_iiif_tiles
 
-from . import clip_client
+# images.importing imports this module too; importing the module (not names
+# from it) lets either one load first.
+from . import clip_client, importing
 from .embeddings import QUERY_VECTOR_SQL, VECTOR_SQL
 from .models import (
     CollectionEmbeddingStats,
+    CollectionContributorStats,
     CollectionRegionStats,
     CollectionStats,
     DuplicateImagePair,
     Image,
     ImportSlot,
+    PreImage,
 )
 from .utils import R2Uploader, R2UploaderError, to_rgb
 
 logger = logging.getLogger(__name__)
 
-# How long a zeroed CollectionRegionStats row must sit untouched before the
-# reconcile below drops it. An internal safety margin against deleting a row a
+# How long a zeroed CollectionRegionStats or CollectionContributorStats row
+# must sit untouched before its reconcile below drops it. An internal safety margin against deleting a row a
 # concurrent refresh is about to rewrite, not a tunable.
 EMPTY_REGION_STATS_TTL = timedelta(days=1)
 
@@ -546,6 +550,152 @@ def cleanup_stale_import_slots():
 
 
 @shared_task(ignore_result=True)
+def delete_r2_keys(keys: list[str]):
+    """Delete R2 objects, e.g. the staged files of deleted PreImages.
+
+    Stragglers left by a failure here are swept by cleanup_orphaned_pre_assets.
+    """
+    if not keys:
+        return
+    try:
+        R2Uploader().delete_files(keys)
+    except R2UploaderError:
+        logger.warning("Failed to delete %d R2 object(s)", len(keys), exc_info=True)
+
+
+@shared_task(bind=True, max_retries=3, default_retry_delay=60, ignore_result=True)
+def generate_pre_image_thumbnail(self, pre_image_id: int, quality: int = 85):
+    """Make the review thumbnail for a staged image, in its displayed orientation."""
+    pre_image = PreImage.objects.filter(pk=pre_image_id).first()
+    if pre_image is None or pre_image.thumbnail:
+        return
+
+    pil_image = download_image(pre_image.permalink)
+    if pil_image is None:
+        logger.warning("Could not download staged image %s", pre_image_id)
+        return
+
+    thumb = create_thumbnail(
+        transform_image(pil_image, pre_image.rotation, pre_image.mirror)
+    )
+    thumb_bytes = BytesIO()
+    thumb.save(thumb_bytes, "WEBP", quality=quality)
+
+    try:
+        r2_uploader = R2Uploader()
+        thumb_url = r2_uploader.upload_file_content(
+            thumb_bytes.getvalue(),
+            pre_image.thumbnail_key,
+            content_type="image/webp",
+            overwrite=True,
+        )
+    except R2UploaderError as exc:
+        raise self.retry(exc=exc)
+
+    updated = PreImage.objects.filter(pk=pre_image_id).update(thumbnail=thumb_url)
+    if not updated:
+        # Reviewed and deleted while the thumbnail was being made.
+        delete_r2_keys.delay([pre_image.thumbnail_key])
+
+
+@shared_task(ignore_result=True)
+def promote_staged_images(collection_id: int):
+    """Move kept staged images into a Collection, in import order.
+
+    Works through up to PRECOLLECTION_PROMOTE_CHUNK images (or the time
+    budget) per run and re-queues itself while promotable images remain.
+    """
+    more = importing.promote_ready_images(
+        collection_id,
+        r2=R2Uploader(),
+        limit=settings.PRECOLLECTION_PROMOTE_CHUNK,
+        time_budget=settings.PRECOLLECTION_PROMOTE_TIME_BUDGET,
+    )
+    if more:
+        promote_staged_images.delay(collection_id)
+
+
+@shared_task(ignore_result=True)
+def promote_staged_images_sweep():
+    """Queue promotion for every Collection whose staged queue head is kept.
+
+    A backstop for the promotion each review submit queues: it catches runs
+    lost to a worker restart and retries promotions that failed.
+    """
+    heads = (
+        PreImage.objects.order_by("pre_collection__target_collection_id", "id")
+        .distinct("pre_collection__target_collection_id")
+        .values_list("pre_collection__target_collection_id", "status", "keep")
+    )
+    for collection_id, status, keep in heads:
+        if status == PreImage.STATUS_READY and keep is True:
+            promote_staged_images.delay(collection_id)
+
+
+@shared_task(ignore_result=True)
+def cleanup_stale_pre_image_slots():
+    """Delete staged upload slots whose expiry has passed uncommitted.
+
+    An abandoned slot holds up the promotion of everything queued after it,
+    so each affected Collection's queue is re-run once it's gone.
+    """
+    stale = PreImage.objects.filter(
+        status=PreImage.STATUS_UPLOADING, upload_expires_at__lt=timezone.now()
+    )
+    collection_ids = set(
+        stale.values_list("pre_collection__target_collection_id", flat=True)
+    )
+    if not collection_ids:
+        return "No stale staged upload slots found."
+
+    with transaction.atomic():
+        count = importing.delete_pre_images(stale)
+    for collection_id in collection_ids:
+        promote_staged_images.delay(collection_id)
+    return f"Cleaned up {count} stale staged upload slot(s)."
+
+
+@shared_task(ignore_result=True)
+def cleanup_orphaned_pre_assets():
+    """Delete objects under pre/ whose PreImage no longer exists.
+
+    Staged files are normally deleted alongside their rows; this catches the
+    rest (cascade deletes, failed deletions). A row always exists before its
+    upload URL is handed out, so an object without one is safe to remove.
+    """
+    r2 = R2Uploader()
+    prefix = PreImage.R2_PREFIX
+    by_uuid = {}
+    for key in r2.iter_keys(prefix):
+        name = key[len(prefix) :]
+        by_uuid.setdefault(name.split(".", 1)[0], []).append(key)
+    if not by_uuid:
+        return "No staged objects found."
+
+    known = set()
+    candidates = list(by_uuid)
+    for start in range(0, len(candidates), 1000):
+        chunk = []
+        for value in candidates[start : start + 1000]:
+            try:
+                chunk.append(uuid.UUID(value))
+            except ValueError:
+                continue
+        known.update(
+            str(u)
+            for u in PreImage.objects.filter(uuid__in=chunk).values_list(
+                "uuid", flat=True
+            )
+        )
+    orphaned = [
+        key for name, keys in by_uuid.items() if name not in known for key in keys
+    ]
+    if orphaned:
+        r2.delete_files(orphaned)
+    return f"Deleted {len(orphaned)} orphaned staged object(s)."
+
+
+@shared_task(ignore_result=True)
 def reconcile_collection_stats():
     """Recompute every CollectionStats row from scratch.
 
@@ -571,6 +721,20 @@ def reconcile_collection_region_stats():
     # still be about to write it.
     CollectionRegionStats.objects.filter(
         total_images=0, updated_at__lt=timezone.now() - EMPTY_REGION_STATS_TTL
+    ).delete()
+
+
+@shared_task(ignore_result=True)
+def reconcile_collection_contributor_stats():
+    """Recompute every CollectionContributorStats row from scratch.
+
+    The same backstop as reconcile_collection_region_stats, including the
+    garbage collection of rows zeroed by refreshes.
+    """
+    CollectionContributorStats.refresh_for()
+    CollectionContributorStats.objects.filter(
+        georeference_count=0,
+        updated_at__lt=timezone.now() - EMPTY_REGION_STATS_TTL,
     ).delete()
 
 

@@ -8,10 +8,16 @@ import "maplibre-gl/dist/maplibre-gl.css";
 
 import maplibregl from "maplibre-gl";
 import type { Map as MapLibreMap } from "maplibre-gl";
+import { ATTRIBUTION_CONTROL_OPTIONS } from "../components/map_display/attribution";
 import type { Polygon } from "geojson";
 import { LayerExtentEditor } from "../components/layer_extent_editor";
 import { LayerMinZoomPicker } from "../components/layer_min_zoom_picker";
-import type { MapLayerType } from "../components/layer_control/types";
+import { styleImageHandlers } from "../components/layer_control/image_handlers";
+import { mapDate } from "../components/map_date";
+import type {
+  ImageHandlerKey,
+  MapLayerType,
+} from "../components/layer_control/types";
 import {
   onColorSchemeChange,
   protomapsStyleUrl,
@@ -24,13 +30,13 @@ import {
 import "../components/map_display/pmtiles_protocol";
 import { initialMapView } from "../constants/map";
 
-const PREVIEW_ZOOM = 13;
-
 type PreviewStatus = "ok" | "waiting" | "error";
 
 interface LayerEditor {
   type: MapLayerType;
   url: string;
+  imageHandler: ImageHandlerKey | "";
+  dateFiltered: boolean;
   attribution: string;
   collection: string;
   minZoom: number | null;
@@ -45,9 +51,15 @@ interface LayerEditor {
   prepareSubmit(event: SubmitEvent): void;
   destroy(): void;
   _syncZoomPicker(): void;
-  _buildMap(style: string): MapLibreMap;
+  _buildMap(
+    style: string,
+    imageHandler: ImageHandlerKey | "",
+    dateFiltered: boolean,
+  ): MapLibreMap;
   _setStatus(status: PreviewStatus, text?: string): void;
 }
+
+const BBOX_PLACEHOLDER = "{bbox-epsg-3857}";
 
 // Mirrors MapLayer.url_shape_error() closely enough to avoid firing tile
 // requests that can't succeed. The model remains the authority on save.
@@ -57,15 +69,16 @@ function urlShapeError(type: MapLayerType, url: string): string | null {
   if (!/^https?:\/\//.test(trimmed)) return "Waiting for a valid tile URL";
   switch (type) {
     case "xyz":
-      return ["{z}", "{x}", "{y}"].every((p) => trimmed.includes(p))
+      return trimmed.includes(BBOX_PLACEHOLDER) ||
+        ["{z}", "{x}", "{y}"].every((p) => trimmed.includes(p))
         ? null
-        : "Waiting for a valid tile URL ({z}/{x}/{y} placeholders required)";
+        : `Waiting for a valid tile URL ({z}/{x}/{y} or ${BBOX_PLACEHOLDER} placeholders required)`;
     case "pmtiles":
       return trimmed.endsWith(".pmtiles")
         ? null
         : "Waiting for a valid tile URL (must end in .pmtiles)";
     case "style":
-      return trimmed.includes("{z}")
+      return trimmed.includes("{z}") || trimmed.includes(BBOX_PLACEHOLDER)
         ? "Waiting for a valid style URL (not a tile template)"
         : null;
   }
@@ -83,6 +96,8 @@ document.addEventListener("alpine:init", () => {
     let editor: LayerExtentEditor | null = null;
     let zoomPicker: LayerMinZoomPicker | null = null;
     let styleUrl: string | null = null;
+    let previewImageHandler: ImageHandlerKey | "" = "";
+    let previewDateFiltered = false;
     let polygon = polygonData.polygon;
     let hasCollection = Boolean(config?.collection);
     const minZoomInput = document.querySelector<HTMLInputElement>(
@@ -125,6 +140,8 @@ document.addEventListener("alpine:init", () => {
     return {
       type: config?.type ?? "pmtiles",
       url: config?.url ?? "",
+      imageHandler: config?.imageHandler ?? "",
+      dateFiltered: config?.dateFiltered ?? false,
       attribution: config?.attribution ?? "",
       collection: config?.collection ?? "",
       minZoom: initialMinZoom,
@@ -145,14 +162,30 @@ document.addEventListener("alpine:init", () => {
         });
       },
 
-      _buildMap(style: string): MapLibreMap {
+      _buildMap(
+        style: string,
+        imageHandler: ImageHandlerKey | "",
+        dateFiltered: boolean,
+      ): MapLibreMap {
         const container = document.getElementById("layer-preview-map");
         if (!container) throw new Error("Missing #layer-preview-map");
         const map = new maplibregl.Map({
           container,
+          attributionControl: ATTRIBUTION_CONTROL_OPTIONS,
           style,
-          ...initialMapView({ zoom: PREVIEW_ZOOM }),
+          ...initialMapView(),
         });
+        if (imageHandler) {
+          void styleImageHandlers(map).use({
+            url: style,
+            image_handler: imageHandler,
+          });
+        }
+        // A time-enabled style previews at the map date, with the compact
+        // slider to move it
+        if (dateFiltered) {
+          mapDate(map).setEnabled(true, { styleIsCurrent: true });
+        }
         map.addControl(new maplibregl.NavigationControl());
         map.addControl(new maplibregl.FullscreenControl());
         map.on("error", (event) => {
@@ -175,18 +208,43 @@ document.addEventListener("alpine:init", () => {
           const shapeError = urlShapeError(this.type, url);
           const wantStyleMode = this.type === "style" && !shapeError;
           const nextStyleUrl = wantStyleMode ? url : null;
+          // Images the handler skipped stay missing from tiles already laid
+          // out, so a handler change rebuilds the map like a URL change does.
+          const nextImageHandler =
+            wantStyleMode && !hasCollection ? this.imageHandler : "";
+          // Likewise the date filter, whose conditions are added to a style's
+          // layers as it loads and aren't taken off again
+          const nextDateFiltered =
+            wantStyleMode && !hasCollection && this.dateFiltered;
 
           // Tear down Geoman before replacing its map. The form owns geometry
           // throughout, including when a style URL fails to load.
-          if (map && nextStyleUrl !== styleUrl) {
+          if (
+            map &&
+            (nextStyleUrl !== styleUrl ||
+              nextImageHandler !== previewImageHandler ||
+              nextDateFiltered !== previewDateFiltered)
+          ) {
             const camera = { center: map.getCenter(), zoom: map.getZoom() };
             await stopEditor();
             map.remove();
-            map = this._buildMap(nextStyleUrl ?? protomapsStyleUrl());
+            map = this._buildMap(
+              nextStyleUrl ?? protomapsStyleUrl(),
+              nextImageHandler,
+              nextDateFiltered,
+            );
             map.jumpTo(camera);
           }
-          if (!map) map = this._buildMap(nextStyleUrl ?? protomapsStyleUrl());
+          if (!map) {
+            map = this._buildMap(
+              nextStyleUrl ?? protomapsStyleUrl(),
+              nextImageHandler,
+              nextDateFiltered,
+            );
+          }
           styleUrl = nextStyleUrl;
+          previewImageHandler = nextImageHandler;
+          previewDateFiltered = nextDateFiltered;
           const currentMap = map;
 
           if (!hasCollection && editor) await stopEditor();

@@ -56,9 +56,6 @@ export interface GeoreferenceConfig {
   isAuthenticated: boolean;
   difficultyFilters: DifficultyFilter[];
   remainingCount: number;
-  defaultMapLat: number;
-  defaultMapLng: number;
-  defaultMapZoom: number;
   urls: GeoreferenceConfigUrls;
   csrfToken: string;
 }
@@ -78,6 +75,8 @@ export interface GeoreferenceState {
   pinPlaced: boolean;
   currentDirection: number | null;
   isJoystickDragging: boolean;
+  // Handle's current distance from the joystick center, in pixels
+  joystickDistance: number;
   bearingLineEnabled: boolean;
   osdCenterlineOverlay: HTMLElement | null;
   contextDisplayMode: ContextDisplayMode;

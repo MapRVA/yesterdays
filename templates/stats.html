@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% load django_vite %}
 
-{% block title %}{% if current_region %}Statistics for {{ current_region.short_name }}{% else %}Statistics{% endif %} - {{ block.super }}{% endblock %}
+{% block title %}{% if current_region %}Statistics for {{ current_region.short_name }}{% else %}Statistics{% endif %} – {{ block.super }}{% endblock %}
 
 {% block extra_css %}
 <style>
@@ -21,7 +21,7 @@
      data-status-labels='{{ status_labels|safe }}'
      data-status-counts='{{ status_counts|safe }}'
      style="display: none;"></div>
-{% vite_asset 'assets/js/pages/stats.js' %}
+{% vite_asset 'assets/js/pages/stats.ts' %}
 {% endblock %}
 
 

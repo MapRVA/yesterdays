@@ -1,6 +1,8 @@
+from operator import attrgetter
 from urllib.parse import urlencode
 
 from django.contrib.gis.geos import Point
+from django.contrib.postgres.search import TrigramWordSimilarity
 from django.core.paginator import Page, Paginator
 from django.db.models import (
     Avg,
@@ -13,12 +15,15 @@ from django.db.models import (
     Value,
     When,
 )
+from django.db.models.functions import Greatest, Lower
+from django.http import JsonResponse
 from django.shortcuts import get_object_or_404, render
 from django.urls import reverse
 
 from regions.context_processors import get_current_region
 from regions.models import Region
 
+from ..contributors import get_top_georeferencers
 from ..models import (
     Collection,
     CollectionRegionStats,
@@ -28,6 +33,7 @@ from ..models import (
     TopRatedImageView,
 )
 from ..utils import _public_collection_stats, get_overall_stats, render_markdown_safe
+from .search.filters import parse_id_list
 
 
 def apply_image_filters(request, queryset):
@@ -299,6 +305,9 @@ def source_detail(request, slug):
         else 0,
         "top_rated_image": top_rated_image,
         "rendered_description": rendered_description,
+        "georeferencers": get_top_georeferencers(
+            [collection.pk for collection in collections], region
+        ),
     }
     return render(request, "images/source_detail.html", context)
 
@@ -307,7 +316,7 @@ def collection_detail(request, source_slug, collection_slug):
     """Detail view for a specific public collection"""
     source = get_object_or_404(Source, slug=source_slug, public=True)
     collection = get_object_or_404(
-        Collection.objects.select_related("stats"),
+        Collection.objects.select_related("stats", "region", "source__region"),
         source=source,
         slug=collection_slug,
         public=True,
@@ -382,8 +391,6 @@ def collection_detail(request, source_slug, collection_slug):
         rendered_description = render_markdown_safe(collection.description)
 
     georeference_params = {"source": source.slug, "collection": collection.slug}
-    if region is not None:
-        georeference_params["region"] = region.wikidata_item.wikidata_id
     georeference_url = (
         reverse("images:georeference_interface") + "?" + urlencode(georeference_params)
     )
@@ -393,6 +400,11 @@ def collection_detail(request, source_slug, collection_slug):
         "collection": collection,
         "browse_region": region,
         "region_fallback": region_fallback,
+        # Where the map starts before zooming to its contents: the browse
+        # region when one applies, else the collection's own (inherited
+        # from its source when unset), rather than the navbar region or the
+        # whole world.
+        "map_view_region": region or collection.effective_region,
         "georeference_url": georeference_url,
         "page_obj": page_obj,
         "total_images": total_images,
@@ -407,8 +419,124 @@ def collection_detail(request, source_slug, collection_slug):
         else 0,
         "top_rated_image": top_rated_image,
         "rendered_description": rendered_description,
+        "georeferencers": get_top_georeferencers([collection.pk], region),
     }
     return render(request, "images/collection_detail.html", context)
+
+
+# Queries longer than this are rejected, matching the other autocompletes.
+_MAX_COLLECTION_AUTOCOMPLETE_QUERY_LEN = 100
+_COLLECTION_AUTOCOMPLETE_LIMIT = 15
+# Minimum trigram word similarity for a typo-only match.
+_COLLECTION_AUTOCOMPLETE_SIMILARITY_THRESHOLD = 0.3
+_COLLECTION_AUTOCOMPLETE_MIN_FUZZY_LEN = 2
+
+
+def _collection_suggestion(collection, image_count):
+    return {
+        "id": collection.pk,
+        "name": collection.name,
+        "source_name": collection.source.name,
+        "image_count": image_count,
+    }
+
+
+def collection_autocomplete(request):
+    """Public GET returning public collections as a JSON array.
+
+    Backs the collection filter on the search page. Results are scoped to
+    the navbar region: only collections holding at least one image there are
+    offered, and ``image_count`` is the regional count. Without a region,
+    every public collection with images is a candidate.
+
+    - ``q`` matches the collection's name or its source's name, fuzzily. A
+      literal match (exact, then prefix, then substring) on either name always
+      outranks a trigram-only hit, as in ``regions.views.region_autocomplete``.
+    - An empty ``q`` lists the collections with the most images, so the
+      dropdown has something to offer as soon as it opens.
+    - ``ids=1,2,3`` instead looks up those collections' labels, for restoring
+      the selection from a shared URL. It ignores the region, so a link still
+      reads properly after switching regions.
+    """
+    ids_param = request.GET.get("ids")
+    if ids_param is not None:
+        try:
+            ids = parse_id_list(ids_param, "ids")
+        except ValueError as e:
+            return JsonResponse({"error": str(e)}, status=400)
+        collections = (
+            Collection.objects.filter(
+                pk__in=ids[:100], public=True, source__public=True
+            )
+            .select_related("source", "stats")
+            .order_by("source__name", "name")
+        )
+        return JsonResponse(
+            [
+                _collection_suggestion(
+                    collection,
+                    getattr(getattr(collection, "stats", None), "total_images", 0),
+                )
+                for collection in collections
+            ],
+            safe=False,
+        )
+
+    query = request.GET.get("q", "").strip()
+    if len(query) > _MAX_COLLECTION_AUTOCOMPLETE_QUERY_LEN:
+        return JsonResponse([], safe=False)
+
+    rows = (
+        _public_collection_stats(get_current_region(request))
+        .filter(total_images__gt=0)
+        .select_related("collection__source")
+    )
+
+    if not query:
+        rows = rows.order_by("-total_images", "collection__name")
+    else:
+        name = "collection__name"
+        source_name = "collection__source__name"
+        literal = Q(**{f"{name}__icontains": query}) | Q(
+            **{f"{source_name}__icontains": query}
+        )
+        matches = literal
+        if len(query) >= _COLLECTION_AUTOCOMPLETE_MIN_FUZZY_LEN:
+            matches |= Q(similarity__gte=_COLLECTION_AUTOCOMPLETE_SIMILARITY_THRESHOLD)
+        rows = (
+            rows.annotate(
+                similarity=Greatest(
+                    TrigramWordSimilarity(query, name),
+                    TrigramWordSimilarity(query, source_name),
+                ),
+                match_rank=Case(
+                    When(
+                        Q(**{f"{name}__iexact": query})
+                        | Q(**{f"{source_name}__iexact": query}),
+                        then=Value(0),
+                    ),
+                    When(
+                        Q(**{f"{name}__istartswith": query})
+                        | Q(**{f"{source_name}__istartswith": query}),
+                        then=Value(1),
+                    ),
+                    When(literal, then=Value(2)),
+                    default=Value(3),
+                    output_field=IntegerField(),
+                ),
+                lower_name=Lower(name),
+            )
+            .filter(matches)
+            .order_by("match_rank", "-similarity", "-total_images", "lower_name")
+        )
+
+    return JsonResponse(
+        [
+            _collection_suggestion(row.collection, row.total_images)
+            for row in rows[:_COLLECTION_AUTOCOMPLETE_LIMIT]
+        ],
+        safe=False,
+    )
 
 
 def image_list(request):
@@ -457,14 +585,41 @@ def image_detail(request, image_id):
     """Display detailed view of an image for georeferencing"""
     image = get_object_or_404(
         Image.objects.select_related(
-            "region", "collection__region", "collection__source__region", "license"
-        ).prefetch_related("subject_mappings__subject__wikidata_item"),
+            # The region's QID builds the "Region:" link to its homepage.
+            "region__wikidata_item",
+            "collection__region__wikidata_item",
+            "collection__source__region__wikidata_item",
+            "license",
+        ).prefetch_related(
+            "subject_mappings__subject__wikidata_item",
+            # The template and its timeline walk every georeference, aerial
+            # georeference, validation and comment with their users; prefetch
+            # them so the query count doesn't grow with an image's activity.
+            "georeferences__georeferenced_by",
+            "georeferences__validations__validated_by",
+            "aerial_georeferences__georeferenced_by",
+            "aerial_georeferences__validations__validated_by",
+            "comments__commented_by",
+            "duplicates",
+        ),
         id=image_id,
     )
 
-    # Get current georeferences (cached HTML is used directly in templates)
-    georeference = image.get_georeference()
-    polygonal_georeference = image.get_aerial_georeference() if image.aerial else None
+    # The most recent georeferences, picked from the prefetched rows rather
+    # than get_georeference()/get_aerial_georeference(), which query again.
+    # The template must use these context variables, not the model methods.
+    georeference = max(
+        image.georeferences.all(), key=attrgetter("georeferenced_at"), default=None
+    )
+    polygonal_georeference = (
+        max(
+            image.aerial_georeferences.all(),
+            key=attrgetter("georeferenced_at"),
+            default=None,
+        )
+        if image.aerial
+        else None
+    )
 
     # Get total count of images in this collection
     total_images_in_collection = image.collection.images.count()
@@ -485,7 +640,7 @@ def image_detail(request, image_id):
 
     context = {
         "image": image,
-        "has_georeference": image.georeferences.exists(),
+        "has_georeference": bool(image.georeferences.all()),
         "georeference": georeference,
         "validations": georeference.validations.all() if georeference else [],
         "polygonal_georeference": polygonal_georeference,

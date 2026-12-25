@@ -23,6 +23,10 @@ def _build_map_layers_data():
         }
         if layer.attribution:
             layer_data["attribution"] = layer.attribution
+        if layer.image_handler:
+            layer_data["image_handler"] = layer.image_handler
+        if layer.date_filtered:
+            layer_data["date_filtered"] = True
         primary_layers.append(layer_data)
 
     return {
@@ -46,21 +50,14 @@ def site_settings(request):
         "site_subtitle": site_settings_model.site_subtitle,
         "footer_content": site_settings_model.footer_content,
         "protomaps_api_key": settings.PROTOMAPS_API_KEY,
-        "default_map_center": [
-            site_settings_model.default_map_longitude,
-            site_settings_model.default_map_latitude,
-        ],
-        "default_map_zoom": site_settings_model.default_map_zoom,
-        "default_search_bbox": [
-            site_settings_model.default_search_bbox_west,
-            site_settings_model.default_search_bbox_south,
-            site_settings_model.default_search_bbox_east,
-            site_settings_model.default_search_bbox_north,
-        ],
         "admin_email": site_settings_model.admin_email,
+        "donation_url": site_settings_model.donation_url,
         "tile_version": get_tile_version(),
         "DIRECTORIES_ENABLED": settings.DIRECTORIES_ENABLED,
         "map_layers_json": json.dumps(_build_map_layers_data()),
+        "time_slider_min_year": settings.TIME_SLIDER_MIN_YEAR,
+        "map_date_default_year": settings.MAP_DATE_DEFAULT_YEAR,
+        "map_tile_cluster_max_zoom": settings.MAP_TILE_CLUSTER_MAX_ZOOM,
     }
 
 

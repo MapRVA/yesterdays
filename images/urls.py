@@ -70,6 +70,28 @@ urlpatterns = [
         views.restore_duplicate_pair,
         name="restore_duplicate_pair",
     ),
+    # Staged import (PreCollection) review (staff)
+    path("precollections/", views.precollection_list, name="precollection_list"),
+    path(
+        "precollections/<int:pk>/reserve/",
+        views.precollection_reserve,
+        name="precollection_reserve",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/",
+        views.precollection_batch_review,
+        name="precollection_batch_review",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/submit/",
+        views.precollection_batch_submit,
+        name="precollection_batch_submit",
+    ),
+    path(
+        "precollections/batches/<uuid:batch_uuid>/release/",
+        views.precollection_batch_release,
+        name="precollection_batch_release",
+    ),
     # List and detail views
     path("", views.image_list, name="image_list"),
     path("stats/", views.image_stats, name="image_stats"),
@@ -132,6 +154,16 @@ urlpatterns = [
         name="bulk_mark_will_not_georef",
     ),
     path(
+        "api/v1/bulk/region/",
+        views.bulk_set_region,
+        name="bulk_set_region",
+    ),
+    path(
+        "api/v1/bulk/region/preview/",
+        views.bulk_region_preview,
+        name="bulk_region_preview",
+    ),
+    path(
         "<int:image_id>/queue-featured-image/",
         views.queue_featured_image,
         name="queue_featured_image",
@@ -156,11 +188,21 @@ urlpatterns = [
         views.vector_tiles_endpoint,
         name="vector_tiles",
     ),
+    path(
+        "api/v1/tiles/v<int:v>/bounds.json",
+        views.vector_tiles_bounds_endpoint,
+        name="vector_tiles_bounds",
+    ),
     # Third-party tile consumers likely won't use our cache-busting versioning:
     path(
         "api/v1/tiles/<int:z>/<int:x>/<int:y>.mvt",
         views.vector_tiles_endpoint,
         name="vector_tiles_unversioned",
+    ),
+    path(
+        "api/v1/collections/autocomplete/",
+        views.collection_autocomplete,
+        name="collection_autocomplete",
     ),
     path("api/v1/search/", views.semantic_search, name="semantic_search"),
     path("api/v1/search/text/", views.text_search, name="text_search"),

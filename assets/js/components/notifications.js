@@ -8,7 +8,9 @@
 /**
  * Show a Bootstrap alert notification
  * @param {string} type - Alert type: 'success', 'danger', 'warning', 'info', 'primary', 'secondary'
- * @param {string} message - Message to display (can include HTML)
+ * @param {string} message - Message to display, as plain text. Never HTML:
+ *   server messages carry subject, image and album titles, some of which come
+ *   from Wikidata or other users.
  * @param {number} duration - Duration in milliseconds before auto-dismiss (default: 5000)
  */
 window.showAlert = function(type, message, duration = 5000) {
@@ -16,10 +18,13 @@ window.showAlert = function(type, message, duration = 5000) {
   alertDiv.className = `alert alert-${type} alert-dismissible fade show position-fixed`;
   alertDiv.style.cssText =
     "top: 20px; right: 20px; z-index: 9999; min-width: 300px;";
-  alertDiv.innerHTML = `
-    ${message}
-    <button type="button" class="btn-close" data-bs-dismiss="alert" aria-label="Close"></button>
-  `;
+  alertDiv.append(String(message ?? ""));
+  const closeButton = document.createElement("button");
+  closeButton.type = "button";
+  closeButton.className = "btn-close";
+  closeButton.dataset.bsDismiss = "alert";
+  closeButton.setAttribute("aria-label", "Close");
+  alertDiv.append(closeButton);
 
   document.body.appendChild(alertDiv);
 

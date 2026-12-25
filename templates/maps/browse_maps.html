@@ -1,12 +1,20 @@
 {% extends 'base.html' %}
+{% load django_vite %}
 
-{% block title %}{% if current_region %}Map Layers for {{ current_region.long_name }}{% else %}Map Layers{% endif %} – Yesterdays{% endblock %}
+{% block title %}Yesterdays Layer Index{% endblock %}
 
 {% block opengraph %}
-	<meta property="og:title" content="{% if current_region %}Map Layers for {{ current_region.long_name }}{% else %}Map Layers{% endif %} – Yesterdays">
+	<meta property="og:title" content="Yesterdays Layer Index">
 	<meta property="og:type" content="website">
 	<meta property="og:url" content="{{ request.build_absolute_uri }}">
 	<meta property="og:description" content="Browse historical map layers{% if current_region %} for {{ current_region.long_name }}{% endif %}, organized by collection.">
+{% endblock %}
+
+{% block extra_js %}
+<script>
+    window.PROTOMAPS_API_KEY = "{{ protomaps_api_key }}";
+</script>
+{% vite_asset 'assets/js/pages/layer_index.ts' %}
 {% endblock %}
 
 {% block content %}
@@ -16,13 +24,13 @@
         <nav aria-label="breadcrumb" class="mb-4">
             <ol class="breadcrumb">
                 <li class="breadcrumb-item"><a href="{% url 'home' %}">Home</a></li>
-                <li class="breadcrumb-item active">Map Layers</li>
+                <li class="breadcrumb-item active">Layer Index</li>
             </ol>
         </nav>
 
         <!-- Page Header -->
         <div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
-            <h1 class="mb-0">Map Layers{% if current_region %} for {{ current_region.long_name }}{% endif %}</h1>
+            <h1 class="mb-0">Yesterdays Layer Index</h1>
             {% if request.user.is_staff %}
                 <a href="{% url 'maps:layer_manage' %}" class="btn btn-outline-secondary">
                     <i class="fas fa-layer-group me-1"></i>Manage Layers
@@ -30,10 +38,19 @@
             {% endif %}
         </div>
 
+        {# Every layer's footprint, worldwide; the camera opens on the selected region. #}
+        <div id="layer-index-map" class="mb-5"
+             role="region" aria-label="Map of layer footprints"
+             data-tiles-url="{% url 'maps:layer_extent_tile' 0 0 0 %}?all=1"
+             data-tiles-maxzoom="{{ layer_tile_max_zoom }}"
+             data-layer-url="{% url 'maps:layer_detail' collection_slug='COLLECTION' layer_slug='LAYER' %}"></div>
+
+        <h2 class="mb-4">{% if current_region %}Layers for {{ current_region.long_name }}{% else %}Explore Layers{% endif %}</h2>
+
         {% for item in collections %}
             <!-- Collection Section -->
             <div class="mb-5">
-                <h2 class="mb-3">{{ item.collection.name }}</h2>
+                <h3 class="mb-3">{{ item.collection.name }}</h3>
                 {% if item.rendered_description %}
                     <div class="text-muted mb-3 markdown-content">{{ item.rendered_description|safe }}</div>
                 {% endif %}

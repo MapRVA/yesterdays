@@ -10,6 +10,7 @@ from psycopg import sql
 from ...in_view import format_distance, in_view_rows, parse_radius
 from ...models import Image
 from ...validation import InvalidInput, validate_latitude, validate_longitude
+from .filters import parse_id_list
 
 logger = logging.getLogger(__name__)
 
@@ -17,10 +18,11 @@ logger = logging.getLogger(__name__)
 def _in_view_filters(request):
     """Parse the page's advanced filters into named-parameter SQL fragments.
 
-    Mirrors the year and subject filters the other search views accept, in the
-    shape ``images.in_view`` wants: fragments over the image table aliased
-    ``i``, with their values in a dict. Raises ``ValueError`` on bad input, the
-    way ``int()`` does, so the caller has a single place to turn it into a 400.
+    Mirrors the year, subject and collection filters the other search views
+    accept, in the shape ``images.in_view`` wants: fragments over the image
+    table aliased ``i``, with their values in a dict. Raises ``ValueError`` on
+    bad input, the way ``int()`` does, so the caller has a single place to turn
+    it into a 400.
     """
     conditions = []
     params = {}
@@ -45,6 +47,11 @@ def _in_view_filters(request):
                 "(i.end_decdate <= %(end_year)s OR i.fuzzy_end_decdate <= %(end_year)s)"
             )
         )
+
+    collection_ids = parse_id_list(request.GET.get("collections"), "collections")
+    if collection_ids:
+        params["collection_ids"] = collection_ids
+        conditions.append(sql.SQL("i.collection_id = ANY(%(collection_ids)s)"))
 
     if request.GET.get("no_subjects", "false").lower() == "true":
         conditions.append(

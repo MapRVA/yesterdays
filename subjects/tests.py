@@ -1,5 +1,6 @@
 import importlib
 import json
+import math
 import re
 from datetime import date, timedelta
 from pathlib import Path
@@ -13,7 +14,7 @@ from django.contrib.admin.sites import AdminSite
 from django.contrib.admin.utils import flatten_fieldsets
 from django.contrib.auth.models import User
 from django.contrib.gis.geos import Point, Polygon
-from django.core.exceptions import ImproperlyConfigured
+from django.core.exceptions import ImproperlyConfigured, ValidationError
 from django.db import IntegrityError, connection, transaction
 from django.test import (
     Client,
@@ -53,6 +54,7 @@ from .models import (
 )
 from .similarity import build_subject_query_embedding
 from .sparql_safety import UnsafeSparqlInput, looks_like_pid, looks_like_qid
+from .subject_ancestors import update_subject_ancestors
 from .tasks import (
     PostpassResultTruncated,
     fetch_osm_features,
@@ -60,7 +62,7 @@ from .tasks import (
     get_next_stale_wikidata_item,
     sync_osm_elements,
 )
-from .views import _MAX_AUTOCOMPLETE_QUERY_LEN
+from .views import _MAX_AUTOCOMPLETE_QUERY_LEN, _public_image_count_annotations
 from .wikidata_aliases import aliases_from_payload, sync_wikidata_aliases
 from .wikidata_closure import (
     ClosureLoadError,
@@ -82,11 +84,11 @@ SQUARE = {
 
 def _subject(title, slug, qid):
     """A Subject with the WikidataItem its NOT NULL FK demands."""
-    return Subject.objects.create(
-        title=title,
-        slug=slug,
-        wikidata_item=WikidataItem.objects.create(wikidata_id=qid, title=title),
+    # bulk_create bypasses WikidataItem.save()'s live Wikidata fetch.
+    (item,) = WikidataItem.objects.bulk_create(
+        [WikidataItem(wikidata_id=qid, title=title)]
     )
+    return Subject.objects.create(title=title, slug=slug, wikidata_item=item)
 
 
 def _feature(osm_type, osm_id, geometry=None):
@@ -634,6 +636,7 @@ wd:Q100 rdfs:label "Test Hall"@en, "Salle d'essai"@fr ;
     wdt:P31 wd:Q200 ;
     wdt:P84 wd:Q300 ;
     wdt:P131 wd:Q700 ;
+    wdt:P149 wd:Q800 ;
     wdt:P1435 wd:Q400 ;
     wdt:P5473 "127-0345" ;
     p:P1435 wds:Q100-aaaa-bbbb .
@@ -675,6 +678,17 @@ wd:Q710 rdfs:label "Test State"@en, "État d'essai"@fr ;
     wdt:P571 "1788-01-01T00:00:00Z"^^xsd:dateTime .
 wd:Q720 rdfs:label "Test Country"@en .
 
+# Style chain: Q100 -P149-> Q800 -P279-> Q810 -P279-> Q820. Q810 isn't an
+# architectural style (Q32880) itself, but is the only route to Q820.
+wd:Q800 rdfs:label "Test Revival"@en ;
+    wdt:P31 wd:Q32880 ;
+    wdt:P279 wd:Q810 .
+wd:Q810 rdfs:label "Test Movement"@en ;
+    wdt:P279 wd:Q820 .
+wd:Q820 rdfs:label "Test Classicism"@en, "Classicisme d'essai"@fr ;
+    wdt:P31 wd:Q32880 ;
+    wdt:P571 "1750-01-01T00:00:00Z"^^xsd:dateTime .
+
 # A non-authority property descriptor - the generalized descriptor branch
 # must mirror it too.
 wd:P1435 wikibase:directClaim wdt:P1435 ;
@@ -714,8 +728,8 @@ class ClosureQueryTests(SimpleTestCase):
     def test_structure(self):
         query = closure_query("Q42")
         # 5 top-level branches (4 UNIONs) + 1 inner in the full-profile
-        # branch + 2 inner in the nav-profile branch.
-        self.assertEqual(query.count("UNION"), 7)
+        # branch + 3 inner in the nav-profile branch.
+        self.assertEqual(query.count("UNION"), 8)
         # The nav predicate whitelist exists exactly once (shared tail).
         self.assertEqual(query.count("skos:altLabel"), 1)
         # One language filter per emission tail: seed, full, nav, descriptors.
@@ -733,6 +747,15 @@ class ClosureQueryTests(SimpleTestCase):
     def test_query_is_valid_sparql(self):
         # pyoxigraph parses the query eagerly - a syntax error raises here.
         pyoxigraph.Store().query(closure_query("Q42"))
+
+    def test_predicate_whitelists_avoid_in(self):
+        # QLever (WDQS v2) runs FILTER(?p IN (...)) ~100x slower than the
+        # equivalent ``=`` chain; see the note above _TAIL_FULL.
+        for include_p131 in (False, True):
+            with self.subTest(include_p131=include_p131):
+                self.assertNotIn(
+                    "?p IN", closure_query("Q42", include_p131=include_p131)
+                )
 
 
 class ClosureQuerySemanticsTests(SimpleTestCase):
@@ -766,6 +789,22 @@ class ClosureQuerySemanticsTests(SimpleTestCase):
         self.assertNotIn(_label("Q200", "bâtiment", "fr"), result)
         self.assertIn(pyoxigraph.Triple(_wd("Q200"), _wdt("P279"), _wd("Q210")), result)
         self.assertIn(_label("Q210", "structure"), result)
+
+    def test_style_chain_gets_nav_profile(self):
+        result = self._closure()
+        for src, pid, dst in (
+            ("Q800", "P279", "Q810"),
+            ("Q810", "P279", "Q820"),
+            ("Q820", "P31", "Q32880"),
+        ):
+            self.assertIn(pyoxigraph.Triple(_wd(src), _wdt(pid), _wd(dst)), result)
+        self.assertIn(_label("Q820", "Test Classicism"), result)
+        self.assertNotIn(_label("Q820", "Classicisme d'essai", "fr"), result)
+        self.assertFalse(
+            any(
+                t.subject == _wd("Q820") and t.predicate == _wdt("P571") for t in result
+            )
+        )
 
     def test_qualifier_target_gets_labels_but_not_statements(self):
         result = self._closure()
@@ -854,8 +893,8 @@ class RegionClosureQueryTests(SimpleTestCase):
 
     def test_region_query_structure(self):
         query = closure_query("Q42", include_p131=True)
-        # One more top-level branch than the subject variant's 7 UNIONs.
-        self.assertEqual(query.count("UNION"), 8)
+        # One more top-level branch than the subject variant's 8 UNIONs.
+        self.assertEqual(query.count("UNION"), 9)
         # The nav predicate whitelist: shared tail plus the P131 tail.
         self.assertEqual(query.count("skos:altLabel"), 2)
         # One language filter per emission tail: seed, full, nav,
@@ -1301,6 +1340,42 @@ class PreferredWikidataLabelTests(SimpleTestCase):
         self.assertEqual(_preferred_wikidata_label({}), "")
 
 
+class PopulateFromWikidataTests(SimpleTestCase):
+    """Parsing real entity JSON, replayed from the cassette (see conftest.py)."""
+
+    def test_reads_every_field(self):
+        item = WikidataItem(wikidata_id="Q139951157")
+
+        self.assertTrue(item.populate_from_wikidata())
+
+        self.assertEqual(item.title, "Richmond Female Institute")
+        self.assertEqual(
+            item.description, "former women's college in Virginia, United States"
+        )
+        self.assertEqual(item.architect, "Wikidata:Q7786998")
+        self.assertIn("Special:Redirect/file/Female_Institute", item.image_url)
+        self.assertEqual(item.inception, date(1853, 3, 2))
+        self.assertEqual(item.demolished, date(1894, 1, 30))
+        self.assertEqual(item.wikipedia_url, "")  # it has no English article
+
+    def test_links_the_english_wikipedia_article(self):
+        item = WikidataItem(wikidata_id="Q43421")
+
+        self.assertTrue(item.populate_from_wikidata())
+
+        self.assertEqual(
+            item.wikipedia_url, "https://en.wikipedia.org/wiki/Richmond%2C_Virginia"
+        )
+
+    def test_item_without_an_english_or_default_label_is_refused(self):
+        # Labelled only in Hungarian
+        self.assertFalse(WikidataItem(wikidata_id="Q999001").populate_from_wikidata())
+
+    def test_nonexistent_item_is_a_validation_error(self):
+        with self.assertRaisesMessage(ValidationError, "404"):
+            WikidataItem(wikidata_id="Q999999999").populate_from_wikidata()
+
+
 class WikidataItemDisplayLabelTests(TestCase):
     def test_existing_qid_placeholder_is_refetched(self):
         item = WikidataItem.objects.bulk_create(
@@ -1496,6 +1571,53 @@ class CommitClosureAliasesTests(TestCase):
         )
 
 
+class SubjectAncestorUpdateTests(TestCase):
+    """The Memgraph -> Postgres category projection."""
+
+    @classmethod
+    def setUpTestData(cls):
+        seed, cls.building, _style = WikidataItem.objects.bulk_create(
+            [
+                WikidataItem(wikidata_id="Q100", title="Test Hall"),
+                WikidataItem(wikidata_id="Q200", title="building"),
+                WikidataItem(wikidata_id="Q800", title="Test Revival"),
+            ]
+        )
+        cls.subject = Subject.objects.bulk_create(
+            [Subject(title="Test Hall", slug="test-hall", wikidata_item=seed)]
+        )[0]
+
+    def _update(self, *qids):
+        client = Mock()
+        client.read.return_value = [{"ancestor": qid} for qid in qids]
+        return update_subject_ancestors(self.subject, client), client
+
+    def _ancestor_qids(self):
+        return set(
+            self.subject.ancestors.values_list("ancestor__wikidata_id", flat=True)
+        )
+
+    def test_update_replaces_rows(self):
+        SubjectAncestor.objects.create(subject=self.subject, ancestor=self.building)
+        count, _ = self._update("Q800")
+        self.assertEqual(count, 1)
+        self.assertEqual(self._ancestor_qids(), {"Q800"})
+
+    def test_ancestors_without_wikidataitem_rows_dropped(self):
+        count, _ = self._update("Q800", "Q999")
+        self.assertEqual(count, 1)
+        self.assertEqual(self._ancestor_qids(), {"Q800"})
+
+    def test_query_includes_architectural_styles(self):
+        _, client = self._update()
+        (query,), params = client.read.call_args
+        self.assertEqual(params, {"qid": "Q100", "style_class": "Q32880"})
+        # The P149 value itself, then the broader styles above it.
+        self.assertIn("[:P1716|P361|P149]->(a:Entity)", query)
+        self.assertIn("-[:P149]->(:Entity)-[:P279 *BFS]->(a:Entity)", query)
+        self.assertIn("-[:P31]->(:Entity {id: $style_class})", query)
+
+
 class BrowseSubjectsTests(TestCase):
     @classmethod
     def setUpTestData(cls):
@@ -1549,6 +1671,161 @@ class BrowseSubjectsTests(TestCase):
         )
         self.assertEqual(response.context["overall_stats"]["total_subjects"], 2)
         self.assertEqual(response.context["overall_stats"]["total_images"], 2)
+
+
+class BrowseSubjectCountsTests(TestCase):
+    """Card counts, ranking, filters and pagination on the browse grid."""
+
+    @classmethod
+    def setUpTestData(cls):
+        public_source = Source.objects.create(
+            name="Counts public source",
+            slug="counts-public",
+            url="https://example.com/counts-public",
+            description="",
+        )
+        private_source = Source.objects.create(
+            name="Counts private source",
+            slug="counts-private",
+            url="https://example.com/counts-private",
+            description="",
+            public=False,
+        )
+        public_collection = Collection.objects.create(
+            source=public_source, name="Public", slug="counts-public"
+        )
+        private_collection = Collection.objects.create(
+            source=public_source,
+            name="Private",
+            slug="counts-private-collection",
+            public=False,
+        )
+        private_source_collection = Collection.objects.create(
+            source=private_source, name="Staged", slug="counts-staged"
+        )
+
+        category_item, alpha_item, beta_item, gamma_item = (
+            WikidataItem.objects.bulk_create(
+                [
+                    WikidataItem(wikidata_id="Q5000", title="Example Category"),
+                    WikidataItem(wikidata_id="Q5001", title="Alpha"),
+                    WikidataItem(wikidata_id="Q5002", title="Beta"),
+                    WikidataItem(wikidata_id="Q5003", title="Gamma"),
+                ]
+            )
+        )
+        cls.alpha = Subject.objects.create(title="Alpha", wikidata_item=alpha_item)
+        cls.beta = Subject.objects.create(title="Beta", wikidata_item=beta_item)
+        cls.gamma = Subject.objects.create(title="Gamma", wikidata_item=gamma_item)
+        SubjectAncestor.objects.bulk_create(
+            [
+                SubjectAncestor(subject=cls.alpha, ancestor=category_item),
+                SubjectAncestor(subject=cls.beta, ancestor=category_item),
+            ]
+        )
+
+        def image(collection, title, subject, **kwargs):
+            image = Image.objects.create(
+                collection=collection,
+                title=title,
+                permalink=f"https://example.com/{title.replace(' ', '-')}.jpg",
+                **kwargs,
+            )
+            SubjectMapping.objects.create(image=image, subject=subject)
+            return image
+
+        alpha_georeferenced = image(public_collection, "alpha one", cls.alpha)
+        image(public_collection, "alpha two", cls.alpha)
+        # None of these are publicly visible originals, so none count.
+        image(
+            public_collection,
+            "alpha duplicate",
+            cls.alpha,
+            duplicate_of=alpha_georeferenced,
+        )
+        image(private_collection, "alpha private", cls.alpha)
+        image(private_source_collection, "alpha staged", cls.alpha)
+
+        beta_georeferenced = image(public_collection, "beta one", cls.beta)
+        for n in range(3):
+            image(public_collection, f"gamma {n}", cls.gamma)
+
+        # Several georeferences on one image still count it once.
+        Georeference.objects.create(
+            image=alpha_georeferenced, point=Point(-77.43, 37.55, srid=4326)
+        )
+        Georeference.objects.create(
+            image=alpha_georeferenced,
+            point=Point(-77.42, 37.56, srid=4326),
+            georeferenced_by=User.objects.create_user(username="counts-tester"),
+        )
+        Georeference.objects.create(
+            image=beta_georeferenced, point=Point(-77.41, 37.57, srid=4326)
+        )
+
+    def get(self, ajax=False, **params):
+        headers = {"HTTP_X_REQUESTED_WITH": "XMLHttpRequest"} if ajax else {}
+        return self.client.get(reverse("subjects:browse_subjects"), params, **headers)
+
+    def test_counts_only_public_originals_and_match_map_panel(self):
+        response = self.get()
+
+        cards = {
+            subject.pk: (subject.total_images, subject.georeferenced_images)
+            for subject in response.context["subjects"]
+        }
+        self.assertEqual(
+            cards,
+            {self.alpha.pk: (2, 1), self.beta.pk: (1, 1), self.gamma.pk: (3, 0)},
+        )
+        panel = {
+            subject.pk: (subject.total_images, subject.georeferenced_images)
+            for subject in Subject.objects.annotate(**_public_image_count_annotations())
+        }
+        self.assertEqual(cards, panel)
+        self.assertEqual(
+            response.context["overall_stats"],
+            {"total_subjects": 3, "total_images": 6},
+        )
+
+    def test_ranks_by_image_count_and_pages_by_offset(self):
+        response = self.get()
+        self.assertEqual(
+            [subject.pk for subject in response.context["subjects"]],
+            [self.gamma.pk, self.alpha.pk, self.beta.pk],
+        )
+        self.assertFalse(response.context["has_more"])
+
+        response = self.get(ajax=True, offset=1)
+        self.assertEqual(
+            [subject.pk for subject in response.context["subjects"]],
+            [self.alpha.pk, self.beta.pk],
+        )
+        self.assertContains(response, 'data-has-more="false"')
+
+    def test_category_filter_keeps_overall_stats(self):
+        response = self.get(category="Q5000")
+
+        self.assertEqual(
+            [subject.pk for subject in response.context["subjects"]],
+            [self.alpha.pk, self.beta.pk],
+        )
+        self.assertEqual(
+            response.context["selected_category"],
+            {"qid": "Q5000", "label": "Example Category"},
+        )
+        self.assertEqual(
+            response.context["overall_stats"],
+            {"total_subjects": 3, "total_images": 6},
+        )
+
+    def test_search_filter_is_case_insensitive(self):
+        response = self.get(ajax=True, filter="gAmMa")
+
+        self.assertEqual(
+            [subject.pk for subject in response.context["subjects"]],
+            [self.gamma.pk],
+        )
 
 
 class BrowseSubjectsRegionTests(TestCase):
@@ -1730,7 +2007,7 @@ class BrowseSubjectsRegionTests(TestCase):
         self.assertEqual(response.context["total_subject_images"], 3)
         self.assertEqual(response.context["browse_region"], self.virginia)
         self.assertFalse(response.context["region_fallback"])
-        self.assertIn("region=Q2001", response.context["georeference_url"])
+        self.assertNotIn("region=", response.context["georeference_url"])
         self.assertIn("subject=Q2011", response.context["georeference_url"])
         self.assertContains(response, "Showing 2 of 3 images in Virginia.")
 
@@ -2656,3 +2933,146 @@ class SubjectSimilarImagesRegionTests(TestCase):
         self.assertIsNone(response.context["browse_region"])
         self.assertFalse(response.context["region_fallback"])
         self.assertNotContains(response, "of 4 images in")
+
+
+def _tile_xy(lon, lat, z):
+    """The XYZ tile containing a WGS84 point at zoom z."""
+    n = 2**z
+    x = int((lon + 180) / 360 * n)
+    y = int((1 - math.asinh(math.tan(math.radians(lat))) / math.pi) / 2 * n)
+    return x, y
+
+
+class SubjectsMapDataTests(TestCase):
+    """What the subjects map is fed: OSM outline tiles and clustered points."""
+
+    LANDMARK = (-77.4360, 37.5410)
+    HYDRANT = (9.4867, 0.4306)
+
+    @classmethod
+    def setUpTestData(cls):
+        source = Source.objects.create(
+            name="Archive", slug="archive", url="https://example.com", description=""
+        )
+        collection = Collection.objects.create(
+            source=source, name="Photos", slug="photos"
+        )
+        cls.images = [
+            Image.objects.create(
+                collection=collection,
+                title=f"Image {i}",
+                permalink=f"https://example.com/{i}.jpg",
+            )
+            for i in range(3)
+        ]
+
+        cls.landmark = _subject("Old City Hall", "old-city-hall", "Q7083694")
+        lon, lat = cls.LANDMARK
+        d = 0.0005
+        OsmElement.objects.create(
+            osm_type="W",
+            osm_id=1,
+            subject=cls.landmark,
+            geometry=Polygon(
+                (
+                    (lon - d, lat - d),
+                    (lon - d, lat + d),
+                    (lon + d, lat + d),
+                    (lon + d, lat - d),
+                    (lon - d, lat - d),
+                ),
+                srid=4326,
+            ),
+        )
+        # A second element of the same subject: still one point on the map.
+        OsmElement.objects.create(
+            osm_type="N",
+            osm_id=2,
+            subject=cls.landmark,
+            geometry=Point(lon + d / 2, lat, srid=4326),
+        )
+        SubjectMapping.objects.create(image=cls.images[0], subject=cls.landmark)
+        SubjectMapping.objects.create(image=cls.images[1], subject=cls.landmark)
+
+        cls.hydrant = _subject("fire hydrant", "fire-hydrant", "Q634299")
+        cls.hydrant.generic = True
+        cls.hydrant.save(update_fields=["generic"])
+        OsmElement.objects.create(
+            osm_type="N",
+            osm_id=3,
+            subject=cls.hydrant,
+            geometry=Point(*cls.HYDRANT, srid=4326),
+        )
+        SubjectMapping.objects.create(image=cls.images[2], subject=cls.hydrant)
+
+        # Has geometry but no images, so there is nothing to show for it.
+        unmapped = _subject("Unmapped", "unmapped", "Q999001")
+        OsmElement.objects.create(
+            osm_type="N",
+            osm_id=4,
+            subject=unmapped,
+            geometry=Point(lon + 0.01, lat, srid=4326),
+        )
+
+    def _points(self):
+        response = self.client.get(reverse("subjects:subject_map_points"))
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response["Content-Type"], "application/geo+json")
+        return response.json()
+
+    def _tile(self, lon, lat, z=14):
+        x, y = _tile_xy(lon, lat, z)
+        response = self.client.get(
+            reverse("images:osm_elements_tiles", kwargs={"z": z, "x": x, "y": y})
+        )
+        self.assertEqual(response.status_code, 200)
+        return response.content
+
+    def test_points_are_one_per_mapped_non_generic_subject(self):
+        data = self._points()
+
+        self.assertEqual(data["type"], "FeatureCollection")
+        self.assertEqual(
+            [f["properties"]["subject_key"] for f in data["features"]],
+            ["Q7083694-old-city-hall"],
+        )
+
+    def test_point_carries_the_tile_feature_properties_and_lies_on_the_subject(self):
+        (feature,) = self._points()["features"]
+
+        self.assertEqual(
+            feature["properties"],
+            {
+                "subject_name": "Old City Hall",
+                "subject_key": "Q7083694-old-city-hall",
+                "image_ids": f"{self.images[0].id},{self.images[1].id}",
+            },
+        )
+        self.assertEqual(feature["geometry"]["type"], "Point")
+        lon, lat = feature["geometry"]["coordinates"]
+        self.assertAlmostEqual(lon, self.LANDMARK[0], delta=0.001)
+        self.assertAlmostEqual(lat, self.LANDMARK[1], delta=0.001)
+
+    def test_points_are_edge_cached_like_the_tiles(self):
+        response = self.client.get(reverse("subjects:subject_map_points"))
+
+        self.assertIn("s-maxage=", response["Cache-Control"])
+        self.assertIn("max-age=0", response["Cache-Control"])
+        self.assertTrue(response["ETag"])
+
+    def test_outline_tiles_include_regular_subjects(self):
+        self.assertTrue(self._tile(*self.LANDMARK))
+
+    def test_outline_tiles_skip_generic_subjects(self):
+        self.assertEqual(self._tile(*self.HYDRANT), b"")
+
+    def test_unmarking_a_generic_subject_puts_it_back_on_the_map(self):
+        Subject.objects.filter(pk=self.hydrant.pk).update(generic=False)
+
+        keys = [f["properties"]["subject_key"] for f in self._points()["features"]]
+        self.assertIn("Q634299-fire-hydrant", keys)
+        self.assertTrue(self._tile(*self.HYDRANT))
+
+    @override_settings(SUBJECT_MAP_MIN_ZOOM=10)
+    def test_outline_tiles_are_empty_below_the_min_zoom(self):
+        self.assertEqual(self._tile(*self.LANDMARK, z=9), b"")

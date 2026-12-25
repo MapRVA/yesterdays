@@ -16,11 +16,13 @@ from .api import (
     get_tile_version,
     osm_elements_vector_tiles_endpoint,
     polygonal_georeferences_at_point,
+    vector_tiles_bounds_endpoint,
     vector_tiles_endpoint,
 )
 from .browse import (
     browse_aerials,
     browse_sources,
+    collection_autocomplete,
     collection_detail,
     image_detail,
     image_list,
@@ -31,6 +33,8 @@ from .core import (
     add_comment,
     bulk_mark_aerial,
     bulk_mark_will_not_georef,
+    bulk_region_preview,
+    bulk_set_region,
     get_min_scale_for_zoom,
     get_random_image,
     image_stats,
@@ -64,6 +68,13 @@ from .georeference import (
     georeference_image,
     georeference_interface,
     validate_georeference,
+)
+from .precollection_review import (
+    precollection_batch_release,
+    precollection_batch_review,
+    precollection_batch_submit,
+    precollection_list,
+    precollection_reserve,
 )
 from .search import (
     find_similar_images,

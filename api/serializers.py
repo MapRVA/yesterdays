@@ -2,6 +2,7 @@ import ipaddress
 import json
 from urllib.parse import urlsplit
 
+from django.conf import settings
 from django.contrib.auth.models import User
 from django.core.exceptions import ValidationError as DjangoValidationError
 from edtf import parse_edtf
@@ -9,6 +10,7 @@ from edtf.parser.edtf_exceptions import EDTFParseException
 from oauth2_provider.settings import oauth2_settings
 from oauth2_provider.validators import AllowedURIValidator
 from rest_framework import serializers
+from rest_framework.validators import UniqueValidator
 from rest_framework_gis.serializers import GeoFeatureModelSerializer
 
 
@@ -32,6 +34,7 @@ from images.models import (
     GeoreferenceValidation,
     Image,
     License,
+    PreCollection,
     Source,
 )
 from subjects.models import OsmElement, Subject, WikidataItem
@@ -559,8 +562,9 @@ class SubjectRelatedField(serializers.SlugRelatedField):
             self.fail("ambiguous", value=data)
 
 
-class ImportCommitSerializer(serializers.Serializer):
-    slot_id = serializers.UUIDField()
+class ImportMetadataSerializer(serializers.Serializer):
+    """Image metadata supplied when committing an uploaded file."""
+
     title = serializers.CharField(max_length=500)
     original_date = serializers.CharField(max_length=50)
     edtf_date = serializers.CharField(max_length=50)
@@ -611,6 +615,10 @@ class ImportCommitSerializer(serializers.Serializer):
         return value
 
 
+class ImportCommitSerializer(ImportMetadataSerializer):
+    slot_id = serializers.UUIDField()
+
+
 class ImportCancelSerializer(serializers.Serializer):
     slot_ids = serializers.ListField(
         child=serializers.UUIDField(), min_length=1, max_length=100
@@ -619,6 +627,109 @@ class ImportCancelSerializer(serializers.Serializer):
 
 class ImageReplaceSerializer(serializers.Serializer):
     slot_id = serializers.UUIDField()
+
+
+PRE_COLLECTION_EXISTS = (
+    "This collection already has a pre-collection; stage images into that one."
+)
+
+
+class PreCollectionSerializer(serializers.ModelSerializer):
+    """A staged-import review queue and how many of its images are in each state."""
+
+    counts = serializers.SerializerMethodField()
+    review_url = serializers.SerializerMethodField()
+
+    class Meta:
+        model = PreCollection
+        fields = [
+            "id",
+            "name",
+            "description",
+            "target_collection",
+            "created_at",
+            "counts",
+            "review_url",
+        ]
+        read_only_fields = ["id", "created_at"]
+        extra_kwargs = {
+            "description": {"required": False, "default": ""},
+            "target_collection": {
+                "validators": [
+                    UniqueValidator(
+                        queryset=PreCollection.objects.all(),
+                        message=PRE_COLLECTION_EXISTS,
+                    )
+                ]
+            },
+        }
+
+    def get_review_url(self, obj):
+        url = obj.get_absolute_url()
+        request = self.context.get("request")
+        return request.build_absolute_uri(url) if request else url
+
+    def get_counts(self, obj):
+        return {
+            "uploading": getattr(obj, "uploading_count", 0),
+            "awaiting_review": getattr(obj, "awaiting_review_count", 0),
+            "reserved": getattr(obj, "reserved_count", 0),
+            "queued_for_import": getattr(obj, "queued_count", 0),
+            "errors": getattr(obj, "error_count", 0),
+        }
+
+
+class StagedUploadItemSerializer(serializers.Serializer):
+    content_type = serializers.CharField(
+        max_length=100, required=False, default="image/jpeg"
+    )
+    # Optional: lets a previously rejected image be skipped before upload.
+    reference_id = serializers.CharField(
+        required=False, allow_blank=True, max_length=100, default=""
+    )
+    source_url = serializers.URLField(required=False, allow_blank=True, default="")
+
+
+class StagedUploadSerializer(serializers.Serializer):
+    items = StagedUploadItemSerializer(many=True, allow_empty=False)
+
+    def validate_items(self, value):
+        limit = settings.PRECOLLECTION_UPLOAD_MAX_SLOTS
+        if len(value) > limit:
+            raise serializers.ValidationError(f"At most {limit} items per request.")
+        return value
+
+
+class StagedCommitItemSerializer(ImportMetadataSerializer):
+    pre_image_uuid = serializers.UUIDField()
+
+
+class StagedCommitSerializer(serializers.Serializer):
+    items = serializers.ListField(child=serializers.DictField(), allow_empty=False)
+
+    def validate_items(self, value):
+        limit = settings.PRECOLLECTION_UPLOAD_MAX_SLOTS
+        if len(value) > limit:
+            raise serializers.ValidationError(f"At most {limit} items per request.")
+        return value
+
+
+class StagedCancelSerializer(serializers.Serializer):
+    pre_image_uuids = serializers.ListField(
+        child=serializers.UUIDField(), min_length=1, max_length=500
+    )
+
+
+class StagedRenewSerializer(serializers.Serializer):
+    pre_image_uuids = serializers.ListField(child=serializers.UUIDField(), min_length=1)
+
+    def validate_pre_image_uuids(self, value):
+        limit = settings.PRECOLLECTION_UPLOAD_MAX_SLOTS
+        if len(value) > limit:
+            raise serializers.ValidationError(
+                f"At most {limit} slots can be renewed per request."
+            )
+        return value
 
 
 class AppRegistrationSerializer(serializers.Serializer):

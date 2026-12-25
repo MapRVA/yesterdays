@@ -3,15 +3,7 @@ import Sortable from "sortablejs";
 
 import "../../styles/components/autocomplete.css";
 import "../../styles/components/subject-cards.css";
-
-/**
- * Escape HTML to prevent XSS
- */
-function escapeHtml(text) {
-  const div = document.createElement("div");
-  div.textContent = text;
-  return div.innerHTML;
-}
+import { escapeHtml, highlight } from "./multi_select_autocomplete";
 
 /**
  * Initialize the subject editor component
@@ -276,8 +268,10 @@ export function initSubjectEditor() {
         element: (item, data) => {
           item.style =
             "display: flex; justify-content: space-between; align-items: center;";
-          let description = data.value.description
-            ? data.value.description.substring(0, 40) + "..."
+          // Titles and descriptions come from Wikidata, which anyone can
+          // edit: escape everything (data.match is escaped by highlight()).
+          const description = data.value.description
+            ? escapeHtml(data.value.description.substring(0, 40)) + "..."
             : "";
           // Set when the query hit a Wikidata alias rather than the title.
           const alias = data.value.matched_alias
@@ -288,25 +282,15 @@ export function initSubjectEditor() {
                 ${data.match}${alias} <small class="text-muted ms-2">${description}</small>
             </span>
             <span class="text-muted" style="display: flex; align-items: center; font-size: 13px; font-weight: 100; text-transform: uppercase;">
-                ${data.value.wikidata_id || ""}
+                ${escapeHtml(data.value.wikidata_id || "")}
             </span>`;
         },
       },
       threshold: 2,
       // The server does the (fuzzy) filtering and ranking; never drop or
       // reorder results client-side. <mark> literal substring hits;
-      // typo-only hits render as plain text.
-      searchEngine: (query, record) => {
-        const idx = record.toLowerCase().indexOf(query.toLowerCase());
-        if (idx === -1) return record;
-        return (
-          record.slice(0, idx) +
-          "<mark>" +
-          record.slice(idx, idx + query.length) +
-          "</mark>" +
-          record.slice(idx + query.length)
-        );
-      },
+      // typo-only hits render as plain (escaped) text.
+      searchEngine: highlight,
       events: {
         input: {
           selection: (event) => {

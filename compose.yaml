@@ -28,9 +28,11 @@ x-app: &app
   environment:
     # DB connection — PG_HOST/PG_PORT target the postgres service; the
     # credentials must match the POSTGRES_* values it initialises with.
+    # PG_DBNAME picks another database on the same server, e.g. a production
+    # snapshot: `PG_DBNAME=georef_prod docker compose up -d web`.
     PG_HOST: postgres
     PG_PORT: "5432"
-    PG_DBNAME: georef
+    PG_DBNAME: ${PG_DBNAME:-georef}
     PG_USER: django_user
     PG_PASSWORD: dev_password
     PG_SSL_MODE: disable

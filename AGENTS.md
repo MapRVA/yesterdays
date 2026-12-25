@@ -12,9 +12,9 @@ Besides placing images on the map (our core goal), this app provides a growing r
 
 The Django project package is `yesterdays/` (settings, root `urls.py`, Celery app). The feature apps are:
 
-- **`images`** — the core app. Holds `Source`, `Collection`, `Image` (with EDTF dates, IIIF tiling, PE-Core embeddings, transforms), the curation staging models (`PreCollection`, `PreImage`), point and aerial (`Georeference`, `AerialGeoreference`) georeferences plus their validations, subject tagging (`SubjectMapping`), `Album`, `Comment`/`ImageRating`, `ImageOfTheDay`, and singletons `SiteSettings` and `TileVersion`.
+- **`images`** — the core app. Holds `Source`, `Collection`, `Image` (with EDTF dates, IIIF tiling, PE-Core embeddings, transforms), the staged-import review queue (`PreCollection`, `PreImage`, `ReviewBatch`, `RejectedPreImage`; pipeline in `images/importing.py`, staff review UI at `/precollections/`), point and aerial (`Georeference`, `AerialGeoreference`) georeferences plus their validations, subject tagging (`SubjectMapping`), `Album`, `Comment`/`ImageRating`, `ImageOfTheDay`, and singletons `SiteSettings` and `TileVersion`.
 - **`subjects`** — named entities attached to images. `Subject` links to a `WikidataItem` (cached Wikidata JSON) and `OsmElement` (cached OSM geometry). `SubjectAncestor` is a denormalized P31/P279 closure projected out of the Memgraph Wikidata mirror.
-- **`regions`** — admin-curated geographic regions backed by Wikidata (`Region` is one-to-one with a `subjects.WikidataItem`; its closure also mirrors the transitive P131 containment chain). `Source`, `Collection`, and `Image` carry an optional `region` FK resolved image → collection → source (`Image.effective_region`). `RegionAncestor` is a denormalized P131 containment closure projected out of the Memgraph mirror. Regions are admin-created only; the public surface is a navbar region selector (choice persisted in a cookie read by `regions.context_processors.current_region`) backed by an autocomplete endpoint at `/regions/api/autocomplete/`. No REST API exposure yet.
+- **`regions`** — admin-curated geographic regions backed by Wikidata (`Region` is one-to-one with a `subjects.WikidataItem`; its closure also mirrors the transitive P131 containment chain). `Source`, `Collection`, and `Image` carry an optional `region` FK resolved image → collection → source (`Image.effective_region`). `RegionAncestor` is a denormalized P131 containment closure projected out of the Memgraph mirror. Regions are admin-created only; the public surface is a navbar region selector (choice persisted in a cookie read by `regions.context_processors.current_region`; a `?region=<QID>` link to any page sets it via `regions.middleware`) backed by an autocomplete endpoint at `/regions/api/autocomplete/`. No REST API exposure yet.
 - **`activity`** — the activity feed and milestones (`GeoreferenceGroup`, `UserMilestone`, `SitewideMilestone`, `SubjectIntroduction`).
 - **`maps`** — curated map layers (`MapLayer`, `LayerCollection`): PMTiles, XYZ, and MapLibre styles shown on the map. Served under `/layers/` (`/maps/` redirects there for backwards compatibility).
 - **`osm_auth`** — OpenStreetMap OAuth login (via `osm_login_python`), plus `UserProfile` and `UserPreferences`. Provides the auth backend and user-settings pages.
@@ -58,7 +58,7 @@ New frontend code is **TypeScript** (`strict`); the sitewide migration is in pro
 
 Other conventions worth knowing:
 - Templates load assets with **`django-vite`**: `{% load django_vite %}` then `{% vite_asset 'assets/js/pages/<name>.js' %}`. `templates/base.html` emits `{% vite_hmr_client %}` and the global `assets/index.js` bundle; pages add their own bundle via `{% block extra_js %}`.
-- `base.html` exposes server-side config to JS as `window.*` globals (e.g. `window.DEFAULT_MAP_CENTER`, `window.MAP_LAYERS_DATA`).
+- `base.html` exposes server-side config to JS as `window.*` globals (e.g. `window.REGION_MAP_CENTER`, `window.MAP_LAYERS_DATA`).
 - Shared helpers are global: `window.showAlert(type, message, duration)`, `window.getCsrfToken()`, `window.Alpine`, `window.bootstrap`.
 - Register Alpine components with `Alpine.data(...)` in page scripts before `Alpine.start()` runs (handled in `index.js` on `DOMContentLoaded`).
 
@@ -91,7 +91,7 @@ The database is **PostgreSQL with PostGIS, pgvector, and pg_trgm** (trigram text
 
 ## Documentation site
 
-Project documentation (published at docs.yesterdays.today) is built from `docs/` with **Zensical** (config in `zensical.toml`) into the gitignored `site/` directory, and deployed to GitHub Pages on push to `trunk`. Build with `uv run --only-group docs zensical build --clean --strict`. To preview locally use `uv run zensical serve -a localhost:8080` — Zensical defaults to port 8000, which collides with the Django dev server.
+Project documentation (published at docs.yesterdays.today) is built from `docs/` with **Zensical** (config in `zensical.toml`) into the gitignored `site/` directory, and deployed to GitHub Pages on push to `trunk`. First run `bun run docs:demos`, which bundles the interactive demos' scripts from the app's TypeScript into `docs/usage/demos/` (gitignored); then build with `uv run --only-group docs zensical build --clean --strict`. CI (`.github/workflows/docs.yml`) also fails on dangling symlinks in `docs/`, since Zensical silently skips them. To preview locally use `uv run zensical serve -a localhost:8080` — Zensical defaults to port 8000, which collides with the Django dev server.
 
 ## Testing and CI
 
@@ -100,6 +100,8 @@ Tests are written with Django's built-in `TestCase` and live in each app's `test
 `docker compose exec web uv run pytest --reuse-db`
 
 Narrow the run with a path (`pytest images`), a node ID (`pytest images/tests.py::SomeTestCase::test_thing`), or `-k <expr>`. Pass `--create-db` once after adding or changing migrations so the reused test database is rebuilt. `testpaths` restricts collection to the Django apps, so `services/clip/` tests aren't picked up; they run from that service's own environment.
+
+Tests never contact Wikidata: the root `conftest.py` replays its responses from a **vcrpy** cassette, `subjects/cassettes/wikidata.yaml`, and an unrecorded request raises an error. If a test needs a new response, run it once with `--record-wikidata` and commit the updated cassette; to refresh every response, delete the file and run the full suite with that flag. Where only a placeholder `WikidataItem` is needed, use `bulk_create`, which skips the fetch.
 
 ## Coding guidelines
 

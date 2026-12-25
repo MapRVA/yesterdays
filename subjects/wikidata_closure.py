@@ -123,6 +123,15 @@ _NODE_LABELS = frozenset({"Entity", "Property"})
 # Region seeds (``closure_query(..., include_p131=True)``) get one extra
 # branch, ``_BRANCH_P131``, whose tail (``_TAIL_NAV_P131``) is the nav
 # profile plus wdt:P131 itself — see the branch's own comment.
+#
+# Predicate whitelists are spelled ``?p = a || ?p = b``, never
+# ``?p IN (a, b)``. SPARQL defines the two as equivalent, but QLever (the
+# WDQS v2 backend) apparently plans an ``IN`` list — and ``VALUES ?p`` —
+# as a scan of every triple with those predicates (rdfs:label alone has
+# hundreds of millions) before joining the closure's few entities.
+# Measured in December 2026: ~25s per closure with ``IN``, a timeout with
+# ``VALUES``, sub-second with ``=`` chains. Filters on ``lang(?o)`` don't
+# steer the planner and stay as ``IN``.
 # ---------------------------------------------------------------------------
 
 _TAIL_FULL = """\
@@ -131,14 +140,14 @@ _TAIL_FULL = """\
 
 _TAIL_NAV = """\
     ?entity ?p ?o .
-    FILTER(?p IN (rdfs:label, skos:altLabel, schema:description,
-                  wdt:P31, wdt:P279))
+    FILTER(?p = rdfs:label || ?p = skos:altLabel || ?p = schema:description ||
+           ?p = wdt:P31 || ?p = wdt:P279)
     {lang_filter}"""
 
 _TAIL_NAV_P131 = """\
     ?entity ?p ?o .
-    FILTER(?p IN (rdfs:label, skos:altLabel, schema:description,
-                  wdt:P31, wdt:P279, wdt:P131))
+    FILTER(?p = rdfs:label || ?p = skos:altLabel || ?p = schema:description ||
+           ?p = wdt:P31 || ?p = wdt:P279 || ?p = wdt:P131)
     {lang_filter}"""
 
 _BRANCH_SEED = (
@@ -185,7 +194,12 @@ _BRANCH_NAV = (
     #     a pq:P361 on a heritage-designation claim; without labels here
     #     the category autocomplete's qualifier arm drops them.
     # (b) class ancestors via wdt:P31?/wdt:P279*.
-    # (c) the "Wikidata item of this property" (P1629) target of each
+    # (c) architectural styles (P149) and everything above them via
+    #     wdt:P279*. The walk isn't limited to styles because some connect
+    #     only through other items (Neoclassical architecture ->
+    #     Neoclassicism -> Classicism); subject_ancestors picks the styles
+    #     back out of the mirrored chain.
+    # (d) the "Wikidata item of this property" (P1629) target of each
     #     cultural-heritage authority-control property (P31 Q18618628) the
     #     seed uses - the register (e.g. National Register of Historic
     #     Places) whose label fetch_authority_ids displays. Scoped to
@@ -201,6 +215,8 @@ _BRANCH_NAV = (
       FILTER(STRSTARTS(STR(?entity), "http://www.wikidata.org/entity/Q"))
     }} UNION {{
       wd:{qid} wdt:P31?/wdt:P279* ?entity .
+    }} UNION {{
+      wd:{qid} wdt:P149/wdt:P279* ?entity .
     }} UNION {{
       wd:{qid} ?claim ?claim_value .
       ?authprop wikibase:directClaim ?claim .
@@ -225,8 +241,8 @@ _BRANCH_PROP_DESCRIPTORS = """\
     wd:{qid} ?claim ?claim_value .
     ?entity wikibase:directClaim ?claim .
     ?entity ?p ?o .
-    FILTER(?p IN (rdfs:label, wikibase:directClaim, wdt:P31, wdt:P1630,
-                  wdt:P1629))
+    FILTER(?p = rdfs:label || ?p = wikibase:directClaim || ?p = wdt:P31 ||
+           ?p = wdt:P1630 || ?p = wdt:P1629)
     {lang_filter}"""
 
 _BRANCH_SITELINK = """\

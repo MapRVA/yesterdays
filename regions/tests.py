@@ -19,18 +19,26 @@ from images.models import (
     Georeference,
     Image,
     ImageOfTheDay,
+    ImageRating,
     SiteSettings,
     Source,
     SubjectMapping,
+    TopRatedImageView,
 )
 from subjects.models import Subject, WikidataItem
 from subjects.sparql_safety import UnsafeSparqlInput
 from subjects.tasks import _do_refresh_wikidata_item, get_next_stale_wikidata_item
-from yesterdays.views import HOME_SUBJECT_LABEL_LIMIT
+from yesterdays.views import HOME_SUBJECT_LABEL_LIMIT, get_top_rated_image
 
 from .admin import RegionAdminForm
-from .context_processors import REGION_COOKIE_NAME, current_region
+from .context_processors import (
+    REGION_COOKIE_MAX_AGE,
+    REGION_COOKIE_NAME,
+    REGION_MAP_ZOOM,
+    current_region,
+)
 from .forms import RegionForm
+from .middleware import SelectRegionMiddleware
 from .models import Region, RegionAncestor
 from .region_ancestors import update_region_ancestors
 from .views import _AUTOCOMPLETE_LIMIT
@@ -1232,6 +1240,77 @@ class CurrentRegionContextProcessorTests(TestCase):
         self.assertIsNone(context["region_map_bounds"])
         self.assertIsNone(context["region_search_bbox"])
 
+    def test_region_map_zoom_is_exposed_with_or_without_a_region(self):
+        # Templates read the zoom even when they end up fitting the world,
+        # so it must never be missing from the context.
+        self.assertEqual(self._context()["region_map_zoom"], REGION_MAP_ZOOM)
+        self.assertEqual(self._context("Q920")["region_map_zoom"], REGION_MAP_ZOOM)
+
+
+class MapPageInitialViewTests(TestCase):
+    """/map/ opens on, and searches, the whole world unless a region is selected."""
+
+    WORLD_BOUNDS = "const mapBounds = [-180, -85.0511, 180, 85.0511];"
+
+    @classmethod
+    def setUpTestData(cls):
+        item = WikidataItem.objects.create(wikidata_id="Q920", title="Richmond")
+        map_bounds = Polygon.from_bbox((-77.7, 37.3, -77.2, 37.8))
+        map_bounds.srid = 4326
+        cls.region = make_region(
+            short_name="Richmond",
+            slug="richmond",
+            wikidata_item=item,
+            map_bounds=map_bounds,
+        )
+
+    def test_no_region_fits_and_searches_the_whole_world(self):
+        response = self.client.get(reverse("map"))
+        self.assertContains(response, self.WORLD_BOUNDS)
+        self.assertContains(response, "const worldView = true;")
+
+    def test_selected_region_fits_and_searches_its_bounds(self):
+        self.client.cookies[REGION_COOKIE_NAME] = "Q920"
+        response = self.client.get(reverse("map"))
+        self.assertContains(response, "const mapBounds = [-77.7, 37.3, -77.2, 37.8];")
+        self.assertNotContains(response, self.WORLD_BOUNDS)
+        self.assertContains(response, "unboundedSearch: worldView,")
+        self.assertContains(response, "const worldView = false;")
+
+    def test_no_region_leaves_the_global_map_config_empty(self):
+        # base.html: null globals tell assets/js/constants/map.ts to fit,
+        # and the geocoder to search, the whole world. There is no
+        # sitewide default place to fall back on any more.
+        response = self.client.get(reverse("map"))
+        self.assertContains(response, "window.REGION_MAP_CENTER = null;")
+        self.assertContains(response, "window.REGION_MAP_BOUNDS = null;")
+        self.assertContains(response, "window.SEARCH_BBOX = null;")
+        self.assertContains(response, f"window.REGION_MAP_ZOOM = {REGION_MAP_ZOOM};")
+        self.assertNotContains(response, "window.DEFAULT_")
+
+    def test_selected_region_fills_the_global_map_config(self):
+        self.client.cookies[REGION_COOKIE_NAME] = "Q920"
+        response = self.client.get(reverse("map"))
+        self.assertContains(
+            response, "window.REGION_MAP_BOUNDS = [-77.7, 37.3, -77.2, 37.8];"
+        )
+        # No geocoder bounds, so the search box falls back to the map bounds.
+        self.assertContains(
+            response, "window.SEARCH_BBOX = [-77.7, 37.3, -77.2, 37.8];"
+        )
+        self.assertContains(response, f"window.REGION_MAP_ZOOM = {REGION_MAP_ZOOM};")
+        self.assertNotContains(response, "window.DEFAULT_")
+
+    def test_geocoder_bounds_outrank_map_bounds_for_search(self):
+        geocoder_bounds = Polygon.from_bbox((-77.6, 37.4, -77.3, 37.7))
+        geocoder_bounds.srid = 4326
+        Region.objects.filter(pk=self.region.pk).update(geocoder_bounds=geocoder_bounds)
+        self.client.cookies[REGION_COOKIE_NAME] = "Q920"
+        response = self.client.get(reverse("map"))
+        self.assertContains(
+            response, "window.SEARCH_BBOX = [-77.6, 37.4, -77.3, 37.7];"
+        )
+
 
 class HomeRegionBranchTests(TestCase):
     """The homepage branches on the navbar region selection."""
@@ -1278,6 +1357,88 @@ class HomeRegionBranchTests(TestCase):
         response = self.client.get(reverse("home"))
         self.assertContains(response, "Place historical images of Richmond on the map!")
         self.assertNotContains(response, "Sitewide tagline")
+
+
+class SelectRegionMiddlewareTests(TestCase):
+    """A ``?region=<QID>`` link selects that region, then drops the param."""
+
+    @classmethod
+    def setUpTestData(cls):
+        item = WikidataItem.objects.bulk_create(
+            [WikidataItem(wikidata_id="Q931", title="San Francisco")]
+        )[0]
+        cls.region = make_region(
+            short_name="San Francisco",
+            long_name="San Francisco, California",
+            slug="san-francisco",
+            wikidata_item=item,
+        )
+
+    def test_known_qid_sets_cookie_and_redirects_to_clean_url(self):
+        response = self.client.get(reverse("home"), {"region": "Q931"})
+        self.assertRedirects(response, reverse("home"), fetch_redirect_response=False)
+        cookie = response.cookies[REGION_COOKIE_NAME]
+        self.assertEqual(cookie.value, "Q931")
+        self.assertEqual(cookie["path"], "/")
+        self.assertEqual(cookie["max-age"], REGION_COOKIE_MAX_AGE)
+        self.assertEqual(cookie["samesite"], "Lax")
+        self.assertFalse(cookie["httponly"])
+
+    def test_followed_redirect_renders_the_selected_region(self):
+        self.client.cookies[REGION_COOKIE_NAME] = "Q1"
+        response = self.client.get(reverse("home"), {"region": "Q931"}, follow=True)
+        self.assertTemplateUsed(response, "home.html")
+        self.assertEqual(response.context["current_region"], self.region)
+
+    def test_other_query_params_survive_the_redirect(self):
+        response = self.client.get(reverse("home"), {"region": "Q931", "foo": "bar"})
+        self.assertRedirects(
+            response, f"{reverse('home')}?foo=bar", fetch_redirect_response=False
+        )
+
+    def test_unknown_or_malformed_values_redirect_without_cookie(self):
+        for value in ("Q404", "san-francisco", "Q12x", ""):
+            with self.subTest(value=value):
+                response = self.client.get(reverse("home"), {"region": value})
+                self.assertRedirects(
+                    response, reverse("home"), fetch_redirect_response=False
+                )
+                self.assertNotIn(REGION_COOKIE_NAME, response.cookies)
+
+    def test_without_param_the_page_renders_normally(self):
+        response = self.client.get(reverse("home"))
+        self.assertEqual(response.status_code, 200)
+        self.assertNotIn(REGION_COOKIE_NAME, response.cookies)
+
+    def test_post_is_not_intercepted(self):
+        response = self.client.post(f"{reverse('home')}?region=Q931")
+        self.assertNotIn(REGION_COOKIE_NAME, response.cookies)
+
+    def test_works_on_other_pages(self):
+        url = reverse("regions:region_index")
+        response = self.client.get(url, {"region": "Q931"})
+        self.assertRedirects(response, url, fetch_redirect_response=False)
+        self.assertEqual(response.cookies[REGION_COOKIE_NAME].value, "Q931")
+
+    def test_api_and_admin_are_exempt(self):
+        for url in ("/api/v2/", "/admin/login/"):
+            with self.subTest(url=url):
+                response = self.client.get(url, {"region": "Q931"})
+                # The admin login has a redirect of its own, to OSM.
+                self.assertNotEqual(response.get("Location"), url)
+                self.assertNotIn(REGION_COOKIE_NAME, response.cookies)
+
+    def test_redirect_path_is_escaped_and_stays_on_this_host(self):
+        middleware = SelectRegionMiddleware(None)
+        for path, expected in (
+            ("/user/who?#/", "/user/who%3F%23/"),
+            ("//example.com/", "/%2Fexample.com/"),
+        ):
+            with self.subTest(path=path):
+                request = RequestFactory().get("/", {"region": "Q931"})
+                request.path = request.path_info = path
+                response = middleware.process_view(request, None, (), {})
+                self.assertEqual(response["Location"], expected)
 
 
 class HomeFeaturedImageRegionTests(TestCase):
@@ -1694,6 +1855,95 @@ class GlobalHomeHeroTests(TestCase):
         self.assertIsNone(response.context["hero_feature"])
 
 
+class TopRatedImageTests(TestCase):
+    """get_top_rated_image, the Open Graph image and the hero's fallback.
+
+    It ranks the ratings table directly rather than reading
+    images_top_rated_view, so these pin it to the view's choice.
+    """
+
+    @classmethod
+    def setUpTestData(cls):
+        source = Source.objects.create(name="Src", slug="src", public=True)
+        cls.collection = Collection.objects.create(
+            name="Coll", slug="coll", source=source, public=True
+        )
+        cls.private_collection = Collection.objects.create(
+            name="Private", slug="private", source=source, public=False
+        )
+        cls.raters = [
+            User.objects.create_user(username=f"rater{i}", password="test")
+            for i in range(3)
+        ]
+
+    def setUp(self):
+        # The pick is cached outside the test transaction.
+        cache.clear()
+
+    def _image(self, title, collection=None, **kwargs):
+        return Image.objects.create(
+            collection=collection or self.collection,
+            title=title,
+            permalink=f"https://img.example.com/{title}.jpg",
+            **kwargs,
+        )
+
+    def _rate(self, image, *ratings):
+        for user, rating in zip(self.raters, ratings):
+            ImageRating.objects.create(image=image, user=user, rating=rating)
+
+    def _view_pick(self):
+        return (
+            TopRatedImageView.objects.order_by(
+                "-sort_value", "-avg_rating", "-vote_count", "image_id"
+            )
+            .values_list("image_id", flat=True)
+            .first()
+        )
+
+    def test_highest_average_wins_then_most_votes(self):
+        self._rate(self._image("one-vote"), 9)
+        two_votes = self._image("two-votes")
+        self._rate(two_votes, 9, 9)
+        self._rate(self._image("lower"), 8, 8, 8)
+        self.assertEqual(get_top_rated_image(), two_votes)
+        self.assertEqual(self._view_pick(), two_votes.pk)
+
+    def test_ties_go_to_the_lowest_id(self):
+        first = self._image("first")
+        self._rate(first, 7)
+        self._rate(self._image("second"), 7)
+        self.assertEqual(get_top_rated_image(), first)
+        self.assertEqual(self._view_pick(), first.pk)
+
+    def test_private_and_duplicate_images_are_skipped(self):
+        public = self._image("public")
+        self._rate(public, 6)
+        self._rate(self._image("private", collection=self.private_collection), 10)
+        self._rate(self._image("duplicate", duplicate_of=public), 10)
+        self.assertEqual(get_top_rated_image(), public)
+        self.assertEqual(self._view_pick(), public.pk)
+
+    def test_unrated_site_falls_back_to_the_first_public_image(self):
+        self._image("private", collection=self.private_collection)
+        first = self._image("first")
+        self._image("second")
+        self.assertEqual(get_top_rated_image(), first)
+        self.assertEqual(self._view_pick(), first.pk)
+
+    def test_site_without_public_images_has_none(self):
+        self._image("private", collection=self.private_collection)
+        self.assertIsNone(get_top_rated_image())
+        self.assertIsNone(self._view_pick())
+
+    def test_loaded_without_the_embedding(self):
+        self._rate(self._image("rated"), 8)
+        self.assertTrue(
+            {"embedding", "search_vector"}
+            <= get_top_rated_image().get_deferred_fields()
+        )
+
+
 class GlobalHomeSubjectsTests(TestCase):
     """The subjects band on the global homepage.
 
@@ -1907,17 +2157,6 @@ class MapDisplayCenterTests(TestCase):
 
     @classmethod
     def setUpTestData(cls):
-        SiteSettings.objects.update_or_create(
-            pk=1,
-            defaults={
-                "default_map_longitude": -1.5,
-                "default_map_latitude": 52.5,
-                "default_search_bbox_west": -2,
-                "default_search_bbox_south": 52,
-                "default_search_bbox_east": -1,
-                "default_search_bbox_north": 53,
-            },
-        )
         item = WikidataItem.objects.bulk_create(
             [WikidataItem(wikidata_id="Q1370", title="Virginia")]
         )[0]
@@ -1928,14 +2167,31 @@ class MapDisplayCenterTests(TestCase):
             wikidata_coordinate_location=Point(-78.6569, 37.4316, srid=4326),
         )
 
-    def test_falls_back_to_site_default_without_a_region(self):
+    WORLD_BOUNDS = "const mapBounds = [-180, -85.0511, 180, 85.0511];"
+
+    def test_opens_on_the_whole_world_without_a_region(self):
         resp = self.client.get(self.url)
-        self.assertContains(resp, "const mapCenter = [-1.5, 52.5];")
+        self.assertContains(resp, self.WORLD_BOUNDS)
+        self.assertContains(resp, "const worldView = true;")
+        self.assertContains(resp, "const mapCenter = [0, 0];")
+
+    def test_zoom_without_a_center_centers_on_null_island(self):
+        resp = self.client.get(self.url, {"zoom_level": "8.5"})
+        self.assertContains(resp, "const mapCenter = [0, 0];")
+        self.assertContains(resp, "zoom: 8.5,")
+        self.assertNotContains(resp, self.WORLD_BOUNDS)
 
     def test_uses_the_selected_region_coordinate(self):
         self.client.cookies[REGION_COOKIE_NAME] = self.region.slug
         resp = self.client.get(self.url)
         self.assertContains(resp, "const mapCenter = [-78.6569, 37.4316];")
+        self.assertContains(resp, "const mapBounds = null;")
+        self.assertContains(resp, "const worldView = false;")
+
+    def test_region_without_bounds_opens_at_the_region_map_zoom(self):
+        self.client.cookies[REGION_COOKIE_NAME] = self.region.slug
+        resp = self.client.get(self.url)
+        self.assertContains(resp, f"zoom: {REGION_MAP_ZOOM},")
 
     def test_custom_centerpoint_outranks_the_wikidata_one(self):
         Region.objects.filter(pk=self.region.pk).update(
@@ -1972,7 +2228,8 @@ class MapDisplayCenterTests(TestCase):
         resp = self.client.get(self.url, {"zoom_level": "8.5"})
         self.assertContains(resp, "const mapBounds = null;")
 
-    def test_unknown_region_slug_falls_back_to_site_default(self):
+    def test_unknown_region_slug_opens_on_the_whole_world(self):
         self.client.cookies[REGION_COOKIE_NAME] = "no-such-region"
         resp = self.client.get(self.url)
-        self.assertContains(resp, "const mapCenter = [-1.5, 52.5];")
+        self.assertContains(resp, self.WORLD_BOUNDS)
+        self.assertContains(resp, "const worldView = true;")

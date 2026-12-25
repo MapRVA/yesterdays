@@ -1,6 +1,7 @@
 import datetime
 import uuid
 
+from django.conf import settings
 from django.contrib.admin.utils import quote
 from django.contrib.auth.models import User
 from django.contrib.gis.db import models as gis_models
@@ -86,33 +87,12 @@ class SiteSettings(models.Model):
         null=True,
         help_text="Admin contact email, used for external API requests (e.g., Nominatim geocoder)",
     )
-    default_map_longitude = models.FloatField(
-        default=-77.43916,
-        help_text="Default map center longitude",
-    )
-    default_map_latitude = models.FloatField(
-        default=37.54376,
-        help_text="Default map center latitude",
-    )
-    default_map_zoom = models.FloatField(
-        default=10.0,
-        help_text="Default map zoom level (0-22, supports decimals like 11.5)",
-    )
-    default_search_bbox_west = models.FloatField(
-        default=-77.61976,
-        help_text="Westernmost longitude for the default search bounding box (used by the geocoder and other location filters)",
-    )
-    default_search_bbox_south = models.FloatField(
-        default=37.44393,
-        help_text="Southernmost latitude for the default search bounding box",
-    )
-    default_search_bbox_east = models.FloatField(
-        default=-77.36673,
-        help_text="Easternmost longitude for the default search bounding box",
-    )
-    default_search_bbox_north = models.FloatField(
-        default=37.60954,
-        help_text="Northernmost latitude for the default search bounding box",
+    donation_url = models.URLField(
+        blank=True,
+        help_text=(
+            "External donation page that /donate redirects to. Leave empty "
+            "and /donate returns 404."
+        ),
     )
     home_feed_item_count = models.PositiveSmallIntegerField(
         default=5,
@@ -680,6 +660,184 @@ class CollectionRegionStats(models.Model):
                 )
 
 
+class CollectionContributorStats(models.Model):
+    """Denormalized per-collection, per-region, per-user georeference counts.
+
+    Backs the "Georeferenced by" avatar stack on source and collection pages
+    (images.contributors), which would otherwise aggregate every georeference
+    under the page on each request. Point and aerial georeferences both
+    count, every submission rather than every image (a user correcting their
+    own pin counts twice, as on the stats page); anonymous submissions and
+    georeferences of duplicate images count nowhere.
+
+    Rows with a NULL region are the collection-wide totals. Rows with a
+    region roll up exactly as CollectionRegionStats does — image ->
+    collection -> source, then up the P131 chain — so the region rows of a
+    page select the same images as Image.objects.in_region. Display names and
+    profile pictures are joined at read time, never copied here.
+
+    Kept current the same way as the other two stats tables: signal handlers
+    refresh on commit, the freshness guard lets the newest snapshot win,
+    pairs that lose their last georeference are written back as zeros, and
+    the periodic reconcile both heals drift and garbage-collects old zeros. A
+    georeference write refreshes only its author's rows; image, collection,
+    source, and region changes refresh whole collections.
+    """
+
+    collection = models.ForeignKey(
+        Collection, on_delete=models.CASCADE, related_name="contributor_stats"
+    )
+    region = models.ForeignKey(
+        "regions.Region",
+        on_delete=models.CASCADE,
+        null=True,
+        blank=True,
+        related_name="collection_contributor_stats",
+        help_text="Null for the collection-wide row",
+    )
+    user = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="collection_contributor_stats"
+    )
+    georeference_count = models.PositiveIntegerField(default=0)
+    # Tie-break between equal counts: whoever started first ranks higher
+    first_georeferenced_at = models.DateTimeField(null=True, blank=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name_plural = "collection contributor stats"
+        constraints = [
+            # NULLS NOT DISTINCT so the collection-wide (NULL region) row is
+            # unique too. Also the unique index ON CONFLICT infers in
+            # REFRESH_SQL, and the one reads use: they filter on collection
+            # and region.
+            models.UniqueConstraint(
+                fields=["collection", "region", "user"],
+                name="collectioncontributorstats_unique",
+                nulls_distinct=False,
+            ),
+        ]
+
+    def __str__(self):
+        where = f" in {self.region}" if self.region_id else ""
+        return f"{self.user} in {self.collection}{where}"
+
+    REFRESH_SQL = """
+    WITH region_expansion AS (
+        -- Kept in sync by hand with CollectionRegionStats.REFRESH_SQL; must
+        -- stay UNION (see the note there)
+        SELECT r.id AS region_id, r.id AS counts_toward_id
+        FROM regions_region r
+        UNION
+        SELECT ra.region_id, r2.id
+        FROM regions_regionancestor ra
+        JOIN regions_region r2 ON r2.wikidata_item_id = ra.ancestor_id
+    ),
+    georefs AS MATERIALIZED (
+        -- One row per counted georeference, with the region its image
+        -- resolves to
+        SELECT
+            c.id AS collection_id,
+            COALESCE(img.region_id, c.region_id, s.region_id) AS region_id,
+            g.georeferenced_by_id AS user_id,
+            g.georeferenced_at
+        FROM images_collection c
+        JOIN images_source s ON s.id = c.source_id
+        JOIN images_image img
+            ON img.collection_id = c.id AND img.duplicate_of_id IS NULL
+        JOIN (
+            SELECT image_id, georeferenced_by_id, georeferenced_at
+            FROM images_georeference
+            UNION ALL
+            SELECT image_id, georeferenced_by_id, georeferenced_at
+            FROM images_aerialgeoreference
+        ) g ON g.image_id = img.id
+        WHERE g.georeferenced_by_id IS NOT NULL {where_clause}
+    ),
+    computed AS (
+        SELECT
+            collection_id, NULL::bigint AS region_id, user_id,
+            COUNT(*) AS georeference_count,
+            MIN(georeferenced_at) AS first_georeferenced_at
+        FROM georefs
+        GROUP BY collection_id, user_id
+        UNION ALL
+        -- Inner join: an image with no effective region counts only toward
+        -- the collection-wide row above
+        SELECT
+            gr.collection_id, exp.counts_toward_id, gr.user_id,
+            COUNT(*), MIN(gr.georeferenced_at)
+        FROM georefs gr
+        JOIN region_expansion exp ON exp.region_id = gr.region_id
+        GROUP BY gr.collection_id, exp.counts_toward_id, gr.user_id
+    ),
+    targets AS (
+        SELECT * FROM computed
+        UNION ALL
+        -- Rows in scope that no longer have any georeferences, written back
+        -- as zeros rather than deleted, for the reason given in
+        -- CollectionRegionStats.REFRESH_SQL
+        SELECT s.collection_id, s.region_id, s.user_id, 0, NULL
+        FROM images_collectioncontributorstats s
+        WHERE {stale_scope}
+          AND s.georeference_count > 0
+          AND NOT EXISTS (
+              SELECT 1 FROM computed x
+              WHERE x.collection_id = s.collection_id
+                AND x.region_id IS NOT DISTINCT FROM s.region_id
+                AND x.user_id = s.user_id
+          )
+    )
+    INSERT INTO images_collectioncontributorstats (
+        collection_id, region_id, user_id, georeference_count,
+        first_georeferenced_at, updated_at
+    )
+    SELECT
+        collection_id, region_id, user_id, georeference_count,
+        first_georeferenced_at,
+        -- Snapshot time; see CollectionStats.REFRESH_SQL
+        STATEMENT_TIMESTAMP()
+    FROM targets
+    ON CONFLICT (collection_id, region_id, user_id) DO UPDATE SET
+        georeference_count = EXCLUDED.georeference_count,
+        first_georeferenced_at = EXCLUDED.first_georeferenced_at,
+        updated_at = EXCLUDED.updated_at
+    -- Freshest snapshot wins
+    WHERE images_collectioncontributorstats.updated_at < EXCLUDED.updated_at
+    """
+
+    @classmethod
+    def refresh_for(cls, collection_ids=None, user_ids=None):
+        """Recompute contributor rows in one upsert.
+
+        Pass collection ids to refresh just those collections, or None to
+        refresh every collection (reconcile). Pass user ids as well to limit
+        the refresh to those users' rows, which is all a georeference write
+        can change.
+        """
+        if collection_ids is not None and not collection_ids:
+            return
+        if user_ids is not None and not user_ids:
+            return
+        where, stale, params, stale_params = [], [], [], []
+        if collection_ids is not None:
+            where.append("c.id = ANY(%s)")
+            stale.append("s.collection_id = ANY(%s)")
+            params.append(list(collection_ids))
+            stale_params.append(list(collection_ids))
+        if user_ids is not None:
+            where.append("g.georeferenced_by_id = ANY(%s)")
+            stale.append("s.user_id = ANY(%s)")
+            params.append(list(user_ids))
+            stale_params.append(list(user_ids))
+        sql = cls.REFRESH_SQL.format(
+            where_clause="".join(f" AND {w}" for w in where),
+            stale_scope=" AND ".join(stale) or "TRUE",
+        )
+        # Bound in SQL-text order: {where_clause} appears before {stale_scope}
+        with connection.cursor() as cursor:
+            cursor.execute(sql, params + stale_params)
+
+
 class CollectionEmbeddingStats(models.Model):
     """
     Per-collection mean image embedding.
@@ -855,58 +1013,38 @@ class DismissedDuplicatePair(models.Model):
 
 
 class PreCollection(models.Model):
-    """Collection within a source containing images that have yet to be reviewed for inclusion"""
+    """A review queue of staged images bound for a target Collection.
 
-    source = models.ForeignKey(
-        Source, on_delete=models.CASCADE, related_name="pre_collections"
+    Images are staged through the import API (see images.importing) and
+    reviewed by staff in batches. Kept images are promoted into the target
+    Collection strictly in PreImage id order, so the Collection's image ids
+    follow import order. A Collection has at most one PreCollection, which
+    keeps each import run contiguous and makes a queue's backlog its own.
+    """
+
+    target_collection = models.OneToOneField(
+        Collection, on_delete=models.CASCADE, related_name="pre_collection"
     )
     name = models.CharField(max_length=200)
-    slug = models.SlugField()
-    url = models.URLField()
     description = models.TextField(blank=True)
-    complete = models.BooleanField(
-        default=False,
-        help_text="Whether this collection has been reviewed and is complete",
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="pre_collections",
     )
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
     def __str__(self):
-        return f"{self.source.name} - {self.name} (Pre-review)"
-
-    def clean(self):
-        """Validate model fields"""
-        super().clean()
-
-        # Prevent marking collection as complete if any images have null keep values
-        if self.complete and self.pk:
-            images_with_null_keep = self.images.filter(keep__isnull=True)
-            if images_with_null_keep.exists():
-                raise ValidationError(
-                    {
-                        "complete": f"Cannot mark collection as complete. {images_with_null_keep.count()} images still need review (keep field is null)."
-                    }
-                )
-
-    def save(self, *args, **kwargs):
-        if not self.slug:
-            self.slug = slugify(self.name[:50])
-        super().save(*args, **kwargs)
+        return f"{self.name} → {self.target_collection.name}"
 
     def get_absolute_url(self):
-        return reverse(
-            "images:pre_collection_detail",
-            kwargs={"source_slug": self.source.slug, "collection_slug": self.slug},
-        )
-
-    @property
-    def is_public(self):
-        """Check if both collection and source are public"""
-        return self.public and self.source.public
+        return f"{reverse('images:precollection_list')}#precollection-{self.pk}"
 
     class Meta:
-        ordering = ["source__name", "name"]
-        unique_together = ["source", "name", "slug"]
+        ordering = ["-created_at"]
 
 
 class License(models.Model):
@@ -955,6 +1093,9 @@ class ImageQuerySet(models.QuerySet):
         thing left out, because the refresh leaves it out as well — both
         tables count non-public collections and sources, and callers apply the
         public filter at read time (see images.utils._public_collection_stats).
+
+        To filter some other model by its image, use in_region_q rather than
+        ``image_id__in=Image.objects.in_region(...)``; it explains why.
         """
         return (
             self.filter(duplicate_of__isnull=True)
@@ -967,6 +1108,46 @@ class ImageQuerySet(models.QuerySet):
             )
             .filter(effective_region_id__in=region.self_and_descendant_ids())
         )
+
+
+def in_region_q(path, region_ids):
+    """Q for rows whose image, reached through ``path``, is in ``region_ids``.
+
+    The join form of ImageQuerySet.in_region, for filtering another model
+    (comments, validations, activity) by its image: the same precedence
+    (image -> collection -> source, first region set wins) and the same
+    exclusion of duplicates. ``region_ids`` is
+    Region.self_and_descendant_ids().
+
+    Embedding in_region as ``image_id__in=`` doesn't scale: no index can
+    answer its COALESCE across three tables, so Postgres materializes every
+    image in the region — a sequential scan of images_image, whose rows are
+    wide with embeddings — before it filters a single row. This instead
+    resolves each row's own image through primary-key joins, so a query
+    walking an index in order under a LIMIT stops after a few lookups.
+    """
+    return Q(**{f"{path}__duplicate_of__isnull": True}) & (
+        Q(**{f"{path}__region__in": region_ids})
+        | Q(
+            **{
+                f"{path}__region__isnull": True,
+                f"{path}__collection__region__in": region_ids,
+            }
+        )
+        | Q(
+            **{
+                f"{path}__region__isnull": True,
+                f"{path}__collection__region__isnull": True,
+                f"{path}__collection__source__region__in": region_ids,
+            }
+        )
+    )
+
+
+# Image columns that nothing showing an image (a card, a thumbnail, a link)
+# reads, and that dwarf the rest of the row: the embedding alone averages
+# about 5 KB. Defer them wherever images are loaded only to be displayed.
+UNDISPLAYED_IMAGE_FIELDS = ("embedding", "search_vector")
 
 
 class Image(models.Model):
@@ -1099,6 +1280,18 @@ class Image(models.Model):
     def has_transform(self):
         """Whether this image has any rotation or mirror transform applied."""
         return self.rotation != 0 or self.mirror != "none"
+
+    @property
+    def map_date_year(self):
+        """The year a date-filtered base map (OpenHistoricalMap) starts at on
+        this image's page: the middle of its date range, kept within the time
+        slider's span. None for an undated image."""
+        if self.start_decdate is None or self.end_decdate is None:
+            return None
+        middle = (self.start_decdate + self.end_decdate) // 2
+        return min(
+            max(middle, settings.TIME_SLIDER_MIN_YEAR), timezone.now().year
+        )
 
     @property
     def display_permalink(self):
@@ -1375,23 +1568,57 @@ class Image(models.Model):
 
 
 class PreImage(models.Model):
-    """Individual image that has yet to be reviewed for inclusion in the site"""
+    """An image staged for review before it joins its target Collection.
 
-    DIFFICULTY_CHOICES = [
-        ("easy", "Easy"),
-        ("medium", "Medium"),
-        ("hard", "Hard"),
+    The row is created when its upload slot is allocated, before the file
+    exists, so its id fixes its place in the promotion queue regardless of
+    when the upload and metadata arrive. Discarded images are deleted (leaving
+    a RejectedPreImage tombstone); kept ones are deleted once promoted.
+    """
+
+    STATUS_UPLOADING = "uploading"
+    STATUS_READY = "ready"
+    STATUS_CHOICES = [
+        (STATUS_UPLOADING, "Uploading"),
+        (STATUS_READY, "Ready"),
     ]
 
-    collection = models.ForeignKey(
+    # Every staged file lives under this flat prefix, keyed by the row's uuid.
+    R2_PREFIX = "pre/"
+
+    pre_collection = models.ForeignKey(
         PreCollection, on_delete=models.CASCADE, related_name="images"
     )
-
-    title = models.CharField(max_length=500)
-    permalink = models.URLField(
-        help_text="Direct link to the image (CDN or processed URL)"
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    status = models.CharField(
+        max_length=20, choices=STATUS_CHOICES, default=STATUS_UPLOADING
     )
-    description = models.TextField(null=True)
+    upload_expires_at = models.DateTimeField(
+        null=True,
+        blank=True,
+        help_text="An upload slot still uploading after this is deleted; "
+        "renewing the slot pushes it back",
+    )
+    created_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="pre_images",
+        help_text="Importer who allocated the upload slot",
+    )
+
+    # Staged file
+    content_type = models.CharField(max_length=100, default="image/jpeg")
+    r2_key = models.CharField(max_length=500)
+    permalink = models.URLField(help_text="Public URL of the staged original")
+    thumbnail = models.URLField(
+        null=True, blank=True, help_text="Public URL of the review thumbnail"
+    )
+
+    # Metadata, filled in at commit; mirrors the import API's commit fields
+    title = models.CharField(max_length=500, blank=True)
+    description = models.TextField(null=True, blank=True)
     license = models.ForeignKey(
         License,
         null=True,
@@ -1399,19 +1626,30 @@ class PreImage(models.Model):
         on_delete=models.SET_NULL,
         related_name="pre_images",
     )
-
+    original_url = models.URLField(
+        null=True, blank=True, help_text="Original URL from the source website"
+    )
     creator = models.CharField(
-        null=True, max_length=100, help_text="Creator(s) of the work"
+        null=True, blank=True, max_length=100, help_text="Creator(s) of the work"
     )
     ref = models.CharField(
-        null=True, max_length=100, help_text="Source-specific reference"
+        null=True, blank=True, max_length=100, help_text="Source-specific reference"
     )
-
     original_date = models.CharField(
-        null=True, max_length=50, help_text="Date information from source"
+        blank=True, max_length=50, help_text="Date information from source"
     )
     edtf_date = models.CharField(
-        null=True, max_length=50, help_text="Date parsed as EDTF"
+        blank=True, max_length=50, help_text="Date parsed as EDTF"
+    )
+    rotation = models.IntegerField(choices=Image.ROTATION_CHOICES, default=0)
+    mirror = models.CharField(
+        max_length=4, choices=Image.MIRROR_CHOICES, default="none"
+    )
+    subject_ids = ArrayField(
+        models.IntegerField(),
+        default=list,
+        blank=True,
+        help_text="Subjects to attach on promotion, in order",
     )
     source_point = gis_models.PointField(
         null=True,
@@ -1420,45 +1658,172 @@ class PreImage(models.Model):
         help_text="Location hint from source metadata (e.g., embedded coordinates from archive)",
     )
 
-    def clean(self):
-        """Validate model fields"""
-        super().clean()
+    # Review
+    batch = models.ForeignKey(
+        "ReviewBatch",
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="images",
+    )
+    keep = models.BooleanField(
+        null=True,
+        default=None,
+        help_text="Null until reviewed; True once kept and queued for promotion",
+    )
+    decided_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="pre_image_decisions",
+    )
+    decided_at = models.DateTimeField(null=True, blank=True)
+    promotion_error = models.TextField(blank=True)
+    promotion_attempts = models.PositiveIntegerField(default=0)
 
-        # Validate EDTF date format if provided
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ["id"]
+        indexes = [
+            models.Index(
+                fields=["pre_collection", "keep", "id"], name="preimage_queue_idx"
+            ),
+            models.Index(
+                fields=["status", "upload_expires_at"],
+                name="preimage_status_expires_idx",
+            ),
+        ]
+
+    def clean(self):
+        super().clean()
         if self.edtf_date:
             try:
                 parse_edtf(self.edtf_date)
             except EDTFParseException as e:
                 raise ValidationError({"edtf_date": f"Invalid EDTF format: {str(e)}"})
 
-    # Review metadata
-    keep = models.BooleanField(
-        null=True,
-        default=None,
-        help_text="Whether to keep this image for the main collection",
-    )
-    imported = models.BooleanField(
-        default=False,
-        help_text="Whether this image has been imported",
-    )
-
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
     def __str__(self):
-        if self.title:
-            return f"{self.title} (Pre-review)"
-        return f"PreImage {self.id} from {self.collection.name}"
+        return self.title or f"PreImage {self.uuid}"
 
     def get_absolute_url(self):
-        # PreImages are for review only, link to admin interface
+        # Staged images have no public page; link to the admin change form.
         return f"/admin/images/preimage/{quote(self.pk)}/change/"
 
     @property
+    def thumbnail_key(self):
+        return f"{self.R2_PREFIX}{self.uuid}.thumb.webp"
+
+    @property
+    def r2_keys(self):
+        """Every R2 object this staged image may own."""
+        return [key for key in (self.r2_key, self.thumbnail_key) if key]
+
+    @property
     def date_display(self):
-        if self.original_date:
-            return str(self.original_date)
-        return "Unknown date"
+        return self.original_date or "Unknown date"
+
+
+class ReviewBatch(models.Model):
+    """A reviewer's reservation of a run of staged images.
+
+    The batch is active until it is submitted, released, or expires. Expiry is
+    lazy: an expired batch's undecided images simply become reservable again,
+    and a late submit succeeds only if nobody has taken them in the meantime.
+    """
+
+    uuid = models.UUIDField(default=uuid.uuid4, unique=True, editable=False)
+    pre_collection = models.ForeignKey(
+        PreCollection, on_delete=models.CASCADE, related_name="batches"
+    )
+    reviewer = models.ForeignKey(
+        User, on_delete=models.CASCADE, related_name="review_batches"
+    )
+    created_at = models.DateTimeField(auto_now_add=True)
+    expires_at = models.DateTimeField()
+    submitted_at = models.DateTimeField(null=True, blank=True)
+    released_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        ordering = ["-created_at"]
+        verbose_name_plural = "review batches"
+
+    def __str__(self):
+        return f"Batch {self.uuid} ({self.reviewer})"
+
+    @classmethod
+    def active_q(cls, prefix="", now=None):
+        """Q matching active batches, optionally through a relation prefix."""
+        now = now or timezone.now()
+        return Q(
+            **{
+                f"{prefix}submitted_at__isnull": True,
+                f"{prefix}released_at__isnull": True,
+                f"{prefix}expires_at__gt": now,
+            }
+        )
+
+    @property
+    def is_open(self):
+        """Not yet submitted or released (it may still have expired)."""
+        return self.submitted_at is None and self.released_at is None
+
+    @property
+    def is_active(self):
+        return self.is_open and self.expires_at > timezone.now()
+
+
+class RejectedPreImage(models.Model):
+    """Tombstone for a discarded staged image.
+
+    Lets the import API skip re-staging an image a reviewer already rejected
+    for the same target Collection. Matched on ref or source URL, so an image
+    with neither can't be recognised.
+    """
+
+    target_collection = models.ForeignKey(
+        Collection, on_delete=models.CASCADE, related_name="rejected_pre_images"
+    )
+    ref = models.CharField(max_length=100, null=True, blank=True)
+    original_url = models.URLField(null=True, blank=True)
+    title = models.CharField(max_length=500, blank=True)
+    rejected_by = models.ForeignKey(
+        User,
+        null=True,
+        blank=True,
+        on_delete=models.SET_NULL,
+        related_name="rejected_pre_images",
+    )
+    rejected_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ["-rejected_at"]
+        indexes = [
+            models.Index(
+                fields=["target_collection", "ref"], name="rejectedpreimage_ref_idx"
+            ),
+            models.Index(
+                fields=["target_collection", "original_url"],
+                name="rejectedpreimage_url_idx",
+            ),
+        ]
+
+    def __str__(self):
+        return f"Rejected {self.ref or self.original_url or self.title}"
+
+    @classmethod
+    def matches(cls, collection_id, ref=None, original_url=None):
+        """Whether a ref or source URL was already rejected for a Collection."""
+        q = Q()
+        if ref:
+            q |= Q(ref=ref)
+        if original_url:
+            q |= Q(original_url=original_url)
+        if not q:
+            return False
+        return cls.objects.filter(q, target_collection_id=collection_id).exists()
 
 
 class ImportSlot(models.Model):

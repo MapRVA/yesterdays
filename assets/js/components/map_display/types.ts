@@ -31,19 +31,31 @@ export interface MapDisplayConfig {
   imageId?: string | null;
   enableScaleVisibility?: boolean;
   includeGeocoder?: boolean;
+  // Search the whole world even when a region is selected
+  unboundedSearch?: boolean;
   geolocate?: boolean;
   aerialGeoreference?: Polygon | MultiPolygon | null;
-  zoomToContents?: boolean;
+  // Bounds endpoint (images:vector_tiles_bounds) for the images the tiles
+  // show; when set, the map zooms to them once they arrive
+  contentBoundsUrl?: string | null;
   directionImageUrl?: string;
   currentImageDirection?: number | null;
+  // Element to show the attribution in, outside the map (a caption under
+  // it, or the page footer); null keeps it in the map's bottom-left corner.
+  attributionContainerId?: string | null;
+  // Whether the date-range slider starts collapsed
+  timeSliderCollapsed?: boolean;
+  // Year a date-filtered base layer (OpenHistoricalMap) starts at, in place
+  // of settings.MAP_DATE_DEFAULT_YEAR (e.g. the image's own date)
+  mapDateYear?: number | null;
 }
 
 // MapDisplayConfig after defaults are applied in initializeMap().
 export interface ResolvedMapDisplayConfig {
   mapId: string;
-  center: [number, number];
-  zoom: number;
-  bounds: MapBounds | null;
+  center: [number, number] | undefined;
+  zoom: number | undefined;
+  bounds: MapBounds | null | undefined;
   hash: boolean;
   vectorTilesUrl: string | null;
   allImagesUrl: string | null;
@@ -51,11 +63,15 @@ export interface ResolvedMapDisplayConfig {
   imageId: string | null;
   enableScaleVisibility: boolean;
   includeGeocoder: boolean;
+  unboundedSearch: boolean;
   geolocate: boolean;
   aerialGeoreference: Polygon | MultiPolygon | null;
-  zoomToContents: boolean;
+  contentBoundsUrl: string | null;
   directionImageUrl: string | null;
   currentImageDirection: number | null;
+  attributionContainerId: string | null;
+  timeSliderCollapsed: boolean;
+  mapDateYear: number | null;
 }
 
 // Shared state threaded through the map_display modules for one map instance.

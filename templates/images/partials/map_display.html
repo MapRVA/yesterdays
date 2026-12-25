@@ -11,18 +11,33 @@ Usage:
 - Custom location: {% include 'images/partials/map_display.html' with image_id=image.id center_lng=-77.44 center_lat=37.53 zoom_level=11.5 %}
   (center_lng/center_lat must be numbers, not strings — see the mapCenter block below.
    Omit them and the map fits the selected region's viewport when configured,
-   falling back to its centerpoint and then the SiteSettings defaults.)
+   falling back to its centerpoint; with no region it fits the whole world.)
 - Geocoder: {% include 'images/partials/map_display.html' with include_geocoder=True %}
 - Scale-based visibility: {% include 'images/partials/map_display.html' with enable_scale_visibility=True %}
 - Regional source/collection maps: pass map_region explicitly to filter image tiles.
-  Set ignore_region_view=True for a global fallback despite a selected navbar region.
+  Set ignore_region_view=True for a whole-world view despite a selected navbar region.
+- Initial viewport from a specific region: pass view_region to start on that region's
+  bounds/centerpoint instead of the navbar region's (explicit center/zoom still win).
 - Auto-zoom to contents: {% include 'images/partials/map_display.html' with zoom_to_contents=True %}
+- Attribution: shown by default as a caption directly under the map. Pass
+  attribution_container_id to render it into an element the page provides
+  instead (the /map/ page uses its footer), or attribution_placement='map' to
+  keep it in the map's bottom-left corner (the iframe embed, which has no room
+  below). Either way it moves into the map while fullscreen.
+- Date-range slider: starts collapsed; pass time_slider_collapsed=False to start
+  it open (the /map/ page does).
+- Map date: pass map_date_year to start a date-filtered base layer
+  (OpenHistoricalMap) at that year rather than settings.MAP_DATE_DEFAULT_YEAR
+  (the image detail page passes the middle of the image's date range).
 {% endcomment %}
 
 <!-- Load bundled map display module (includes all CSS) -->
 {% vite_asset 'assets/js/components/map_display/index.ts' %}
 
 <div id="{{ map_id|default:'map-display' }}"></div>
+{% if not attribution_container_id and attribution_placement != 'map' %}
+<div id="{{ map_id|default:'map-display' }}-attribution" class="map-attribution map-attribution-caption"></div>
+{% endif %}
 
 <script>
 document.addEventListener('DOMContentLoaded', function() {
@@ -32,6 +47,7 @@ document.addEventListener('DOMContentLoaded', function() {
     {% if disable_image_points %}
     const vectorTilesUrl = null;
     const allImagesUrl = null;
+    const contentBoundsUrl = null;
     {% elif show_other_images and image_id %}
     const baseUrlParams = new URLSearchParams();
     {% if enable_scale_filter %}
@@ -47,6 +63,7 @@ document.addEventListener('DOMContentLoaded', function() {
 
     // Current image will be shown via GeoJSON, so vector tiles start hidden (null)
     const vectorTilesUrl = null;
+    const contentBoundsUrl = null;
     {% else %}
     const urlParams = new URLSearchParams();
 
@@ -78,13 +95,27 @@ document.addEventListener('DOMContentLoaded', function() {
         vectorTilesUrl += '?' + urlParams.toString();
     }
 
+    // Exact bounds of the same images, to zoom to (the tiles' own points are
+    // snapped to their grid, too coarse to fit to from a zoomed-out view)
+    {% if zoom_to_contents %}
+    let contentBoundsUrl = window.location.origin + '{% url "images:vector_tiles_bounds" v=tile_version %}';
+    if (urlParams.toString()) {
+        contentBoundsUrl += '?' + urlParams.toString();
+    }
+    {% else %}
+    const contentBoundsUrl = null;
+    {% endif %}
+
     const allImagesUrl = null;
     {% endif %}
 
     // Map center, in precedence order: an explicit center passed by the
-    // caller, then the region picked in the navbar (its admin-set
+    // caller, then a view_region passed by the caller, then the region
+    // picked in the navbar (its admin-set
     // centerpoint, else its Wikidata P625 coordinate — Region resolves
-    // that), then the sitewide default from SiteSettings. Compared
+    // that), then 0,0 rather than assuming a place — which only shows when
+    // an embed passes a zoom but no center; otherwise the whole-world
+    // bounds below override it. Compared
     // against None, not truthiness, so a deliberate 0 still counts.
     // center_lng/center_lat must reach us as numbers, never raw strings —
     // they land in a JS numeric position, where autoescaping won't save us
@@ -92,27 +123,39 @@ document.addEventListener('DOMContentLoaded', function() {
     // with a comma decimal separator would silently split the array.
     {% if center_lng is not None and center_lat is not None %}
     const mapCenter = [{{ center_lng|unlocalize }}, {{ center_lat|unlocalize }}];
+    {% elif view_region %}
+    const mapCenter = [{{ view_region.coordinate_location.x|unlocalize }}, {{ view_region.coordinate_location.y|unlocalize }}];
     {% elif current_region and not ignore_region_view %}
     const mapCenter = [{{ current_region.coordinate_location.x|unlocalize }}, {{ current_region.coordinate_location.y|unlocalize }}];
     {% else %}
-    const mapCenter = [{{ default_map_center.0|unlocalize }}, {{ default_map_center.1|unlocalize }}];
+    const mapCenter = [0, 0];
     {% endif %}
 
     // Region bounds are used only when the caller did not specify a camera
-    // setting. Explicit content and embed parameters retain precedence.
+    // setting. Explicit content and embed parameters retain precedence. A
+    // region without bounds opens on its centerpoint (above) instead. With
+    // no region at all the map opens on the whole world, to Web Mercator's
+    // latitude limits, and its geocoder searches the whole world to match.
     {% if center_lng is not None and center_lat is not None or zoom_level is not None %}
     const mapBounds = null;
-    {% elif region_map_bounds and not ignore_region_view %}
-    const mapBounds = {{ region_map_bounds }};
+    const worldView = false;
+    {% elif view_region %}
+    const mapBounds = {% if view_region.map_bbox %}{{ view_region.map_bbox }}{% else %}null{% endif %};
+    const worldView = false;
+    {% elif current_region and not ignore_region_view %}
+    const mapBounds = {% if region_map_bounds %}{{ region_map_bounds }}{% else %}null{% endif %};
+    const worldView = false;
     {% else %}
-    const mapBounds = null;
+    // Matches WORLD_BOUNDS in assets/js/constants/map.ts.
+    const mapBounds = [-180, -85.0511, 180, 85.0511];
+    const worldView = true;
     {% endif %}
 
     // Initialize the map using the global function from the bundled module
     window.initializeMap({
         mapId: mapId,
         center: mapCenter,
-        zoom: {% if zoom_level is not None %}{{ zoom_level|unlocalize }}{% else %}{{ default_map_zoom|unlocalize }}{% endif %},
+        zoom: {% if zoom_level is not None %}{{ zoom_level|unlocalize }}{% else %}{{ region_map_zoom|unlocalize }}{% endif %},
         bounds: mapBounds,
         hash: {{ hash|yesno:"true,false,false" }},
         vectorTilesUrl: vectorTilesUrl,
@@ -122,11 +165,15 @@ document.addEventListener('DOMContentLoaded', function() {
         // Scale zoom thresholds live in assets/js/components/map_display/scale_visibility.ts
         enableScaleVisibility: {{ enable_scale_visibility|yesno:"true,false,false" }},
         includeGeocoder: {{ include_geocoder|yesno:"true,false,false" }},
+        unboundedSearch: worldView,
         geolocate: {{ geolocate|yesno:"true,false,false" }},
         aerialGeoreference: {% if aerial_georeference %}{{ aerial_georeference.polygon.geojson|safe }}{% else %}null{% endif %},
-        zoomToContents: {{ zoom_to_contents|yesno:"true,false,false" }},
+        contentBoundsUrl: contentBoundsUrl,
         directionImageUrl: '{% static "images/surveillance-direction.png" %}',
-        currentImageDirection: {% if current_image_direction is not None and current_image_direction != "" %}{{ current_image_direction }}{% else %}null{% endif %}
+        currentImageDirection: {% if current_image_direction is not None and current_image_direction != "" %}{{ current_image_direction }}{% else %}null{% endif %},
+        attributionContainerId: {% if attribution_container_id %}'{{ attribution_container_id|escapejs }}'{% elif attribution_placement == 'map' %}null{% else %}mapId + '-attribution'{% endif %},
+        timeSliderCollapsed: {% if time_slider_collapsed is False %}false{% else %}true{% endif %},
+        mapDateYear: {% if map_date_year is not None %}{{ map_date_year|unlocalize }}{% else %}null{% endif %}
     });
 });
 </script>

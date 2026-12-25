@@ -18,12 +18,16 @@ logger = logging.getLogger(__name__)
 # ``description_en`` holds the first English literal the closure load saw
 # (the write bakes in the ``SAMPLE`` the old SPARQL read did); ``P571``
 # (inception) and ``P576`` (dissolved, abolished or demolished) are list
-# properties, so ``head()`` picks the first value of each.
+# properties, so ``head()`` picks the first value of each. ``P4129`` is the
+# Cinema Treasures ID, linked through its property node's ``P1630`` formatter.
 _SUBJECT_FACTS_QUERY = """\
 MATCH (e:Entity {id: $qid})
+OPTIONAL MATCH (ct:Property {id: 'P4129'})
 RETURN e.description_en AS description,
        head(e.P571) AS inception,
-       head(e.P576) AS dissolved
+       head(e.P576) AS dissolved,
+       head(e.P4129) AS cinemaTreasuresId,
+       head(ct.P1630) AS cinemaTreasuresFormatter
 """
 
 
@@ -134,14 +138,15 @@ def _parse_wikidata_date(value):
 
 def fetch_subject_facts(qid):
     """
-    Return ``{description, inception, dissolved}`` for one Subject.
+    Return display-ready Wikidata facts for one Subject.
 
     ``description`` is the English description literal (str, omitted if
     absent). ``inception`` and ``dissolved`` are ``datetime.date`` values
     parsed from the first ``P571`` / ``P576`` value respectively, each
-    omitted if absent or unparseable. Returns ``{}`` on Q-ID validation
-    failure or Memgraph error so callers can render the page without the
-    Wikidata fields.
+    omitted if absent or unparseable. ``cinema_treasures_url`` links to the
+    theater's Cinema Treasures page, omitted if it has no ``P4129`` value.
+    Returns ``{}`` on Q-ID validation failure or Memgraph error so callers
+    can render the page without the Wikidata fields.
     """
     try:
         validate_qid(qid)
@@ -166,4 +171,10 @@ def fetch_subject_facts(qid):
         parsed = _parse_wikidata_date(row.get(key))
         if parsed:
             facts[key] = parsed
+    if row.get("cinemaTreasuresId"):
+        url = _authority_url(
+            row.get("cinemaTreasuresFormatter"), row["cinemaTreasuresId"]
+        )
+        if url:
+            facts["cinema_treasures_url"] = url
     return facts

@@ -1,0 +1,62 @@
+/* Overlapping profile pictures on one line: templates/auth/partials/avatar_stack.html */
+
+.avatar-stack {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5em;
+  line-height: var(--avatar-size);
+  white-space: nowrap;
+}
+
+.avatar-stack-avatars {
+  display: inline-flex;
+  /* Leave room for the first avatar's ring */
+  padding-left: 2px;
+}
+
+.avatar-stack-item {
+  position: relative;
+  display: inline-block;
+  box-sizing: content-box;
+  width: var(--avatar-size);
+  height: var(--avatar-size);
+  border-radius: 50%;
+  /* A ring in the page colour separates overlapping avatars, in either theme.
+     It's this element's own background showing around the picture, not a
+     box-shadow: a shadow and the picture are clipped to separate curves, and
+     Firefox antialiases them apart, leaving a hairline gap between the two.
+     Here the picture's edge blends into the solid ring instead. The negative
+     margin keeps the ring out of the layout, as a shadow would. */
+  padding: 2px;
+  margin: -2px;
+  background-color: var(--bs-body-bg);
+  transition: transform 0.15s ease;
+}
+
+.avatar-stack-item + .avatar-stack-item {
+  margin-left: calc(var(--avatar-size) * -0.3 - 2px);
+}
+
+.avatar-stack-item:hover,
+.avatar-stack-item:focus-visible {
+  /* Lift above its neighbours, whatever its place in the stack */
+  z-index: 10 !important;
+  transform: translateY(-2px);
+}
+
+/* The picture or stand-in itself is a .user-avatar (user-avatar.css), sized
+   by the inherited --avatar-size to fill the ring's content box */
+.avatar-stack-item .user-avatar {
+  display: block;
+}
+
+/* Tooltips are plain text (usernames are user-supplied), so honour the
+   newline between the name and the count rather than using HTML */
+.avatar-stack-tooltip .tooltip-inner {
+  white-space: pre-line;
+}
+
+.avatar-stack-label,
+.avatar-stack-more {
+  font-size: 0.875em;
+}

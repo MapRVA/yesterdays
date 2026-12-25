@@ -7,6 +7,7 @@ from images.models import (
     Collection,
     Georeference,
     Image,
+    PreCollection,
     Source,
 )
 from subjects.models import Subject
@@ -92,6 +93,16 @@ class CollectionFilter(filters.FilterSet):
     class Meta:
         model = Collection
         fields = ["source", "slug"]
+
+
+class PreCollectionFilter(filters.FilterSet):
+    target_collection = NumberInFilter(
+        field_name="target_collection_id", lookup_expr="in"
+    )
+
+    class Meta:
+        model = PreCollection
+        fields = ["target_collection"]
 
 
 class SubjectFilter(filters.FilterSet):

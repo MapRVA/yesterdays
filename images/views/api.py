@@ -319,6 +319,29 @@ def bump_tile_version():
     return str(TileVersion.bump())
 
 
+def _image_point_filters(request):
+    """The image filters shared by the image_points tiles and their bounds.
+
+    Returns the keyword arguments for ``_image_point_conditions`` and whether
+    any filter is set.
+    """
+    region_qid = request.GET.get("region")
+    filters = {
+        "image_id": request.GET.get("image"),
+        "collection_id": request.GET.get("collection"),
+        "source_id": request.GET.get("source"),
+        "subject_id": request.GET.get("subject"),
+        "album_id": request.GET.get("album"),
+        "georeferenced_by": request.GET.get("georeferenced_by"),
+        "region": (
+            get_object_or_404(Region, wikidata_item__wikidata_id=region_qid)
+            if region_qid
+            else None
+        ),
+    }
+    return filters, any(filters.values())
+
+
 def vector_tiles_endpoint(request, z, x, y, v=None):
     """Return MVT vector tiles of georeferenced images.
 
@@ -332,46 +355,54 @@ def vector_tiles_endpoint(request, z, x, y, v=None):
     enable_scale_filter = (
         request.GET.get("enable_scale_filter", "false").lower() == "true"
     )
-    image_id = request.GET.get("image")
-    collection_id = request.GET.get("collection")
-    source_id = request.GET.get("source")
-    subject_id = request.GET.get("subject")
-    album_id = request.GET.get("album")
-    georeferenced_by = request.GET.get("georeferenced_by")
-
-    region_qid = request.GET.get("region")
-    region = (
-        get_object_or_404(Region, wikidata_item__wikidata_id=region_qid)
-        if region_qid
-        else None
-    )
-    is_filtered = any(
-        [
-            image_id,
-            collection_id,
-            source_id,
-            subject_id,
-            album_id,
-            georeferenced_by,
-            region,
-        ]
-    )
+    # Clients that need each image (ids, directions) at every zoom opt out of
+    # low-zoom clustering. Not a filter: the tile still holds every image.
+    points = request.GET.get("points", "").lower() in ("1", "true")
+    filters, is_filtered = _image_point_filters(request)
 
     mvt_data = _generate_tile(
-        z,
-        x,
-        y,
-        enable_scale_filter,
-        image_id,
-        collection_id,
-        source_id,
-        subject_id,
-        album_id,
-        georeferenced_by,
-        region=region,
+        z, x, y, enable_scale_filter, points=points, **filters
     )
 
     return _make_tile_response(mvt_data, is_filtered, versioned=v is not None)
+
+
+def vector_tiles_bounds_endpoint(request, v):
+    """Return the exact bounds of the images the image_points tiles hold for
+    the same filters, as ``{"bbox": [west, south, east, north]}`` (null when
+    there are none).
+
+    Maps that zoom to their contents fit to this rather than to the features
+    of their first tiles: those are snapped to the tile grid, which at the
+    whole-world zoom is ~10 km, enough to miss a tight cluster entirely.
+    Cached like the tiles; it lives under the same tile version.
+    """
+    filters, is_filtered = _image_point_filters(request)
+    where_conditions, where_params = _image_point_conditions(**filters)
+    where_sql = " AND ".join(where_conditions) or "TRUE"
+
+    # Web Mercator maps each axis monotonically to longitude/latitude, so the
+    # transformed extent is the extent of the transformed points.
+    sql = f"""
+        SELECT ST_XMin(e), ST_YMin(e), ST_XMax(e), ST_YMax(e) FROM (
+            SELECT ST_Transform(
+                ST_SetSRID(ST_Extent(point_3857)::geometry, 3857), 4326
+            ) AS e
+            FROM public_georeferences_mvt
+            WHERE {where_sql}
+        ) extent
+        WHERE e IS NOT NULL
+    """
+    with connection.cursor() as cursor:
+        cursor.execute(sql, where_params)
+        row = cursor.fetchone()
+
+    response = JsonResponse({"bbox": list(row) if row else None})
+    if is_filtered:
+        response["Cache-Control"] = "public, max-age=0, s-maxage=300"
+    else:
+        response["Cache-Control"] = "public, max-age=86400, s-maxage=604800"
+    return response
 
 
 def _make_tile_response(
@@ -396,30 +427,38 @@ def _make_tile_response(
     return response
 
 
-def _generate_tile(
-    z,
-    x,
-    y,
-    enable_scale_filter,
-    image_id,
-    collection_id,
-    source_id,
-    subject_id,
-    album_id,
+# Image-point tile columns: filtering (id, fuzzy dates), scale visibility, and
+# direction icons need the base set at every zoom; the detail set is for popups.
+_TILE_BASE_COLUMNS = (
+    "image_id AS id",
+    "fuzzy_start_decdate",
+    "fuzzy_end_decdate",
+    "scale",
+    "direction",
+)
+_TILE_DETAIL_COLUMNS = (
+    "thumbnail",
+    "original_date",
+    "edtf_date",
+    "start_decdate",
+    "end_decdate",
+    "confidence",
+)
+
+
+def _image_point_conditions(
+    image_id=None,
+    collection_id=None,
+    source_id=None,
+    subject_id=None,
+    album_id=None,
     georeferenced_by=None,
     region=None,
-) -> bytes:
-    """Generate MVT tile from database."""
-
-    # Build WHERE conditions for filtering
+):
+    """WHERE conditions (and their params) selecting the images in
+    public_georeferences_mvt that match the given filters."""
     where_conditions = []
     where_params = []
-
-    if enable_scale_filter:
-        min_scale = get_min_scale_for_zoom(z)
-        if min_scale is not None:
-            where_conditions.append("(scale >= %s OR scale = 0)")
-            where_params.append(min_scale)
 
     if image_id:
         where_conditions.append("image_id = %s")
@@ -476,36 +515,111 @@ def _generate_tile(
         )
         where_params.append(georeferenced_by)
 
-    where_clause = " AND ".join(where_conditions)
+    return where_conditions, where_params
 
-    if where_clause:
-        where_clause_sql = f"WHERE {where_clause} AND ST_Intersects(point_3857, ST_TileEnvelope(%s, %s, %s))"
-    else:
-        where_clause_sql = (
-            "WHERE ST_Intersects(point_3857, ST_TileEnvelope(%s, %s, %s))"
-        )
 
-    sql = f"""
-        SELECT ST_AsMVT(mvtgeoms.*, 'image_points') as mvt FROM (
-            SELECT
-                ST_AsMVTGeom(point_3857, ST_TileEnvelope(%s, %s, %s)) AS geom,
-                image_id as id,
-                thumbnail,
-                original_date,
-                edtf_date,
-                start_decdate,
-                fuzzy_start_decdate,
-                end_decdate,
-                fuzzy_end_decdate,
-                scale,
-                direction,
-                confidence
-            FROM public_georeferences_mvt
-            {where_clause_sql}
-        ) mvtgeoms
+def _generate_tile(
+    z,
+    x,
+    y,
+    enable_scale_filter,
+    image_id=None,
+    collection_id=None,
+    source_id=None,
+    subject_id=None,
+    album_id=None,
+    georeferenced_by=None,
+    region=None,
+    points=False,
+) -> bytes:
+    """Generate MVT tile from database.
+
+    Up to MAP_TILE_CLUSTER_MAX_ZOOM (unless ``points``), images that land on
+    the same tile-grid cell with the same fuzzy dates become one feature with
+    a count ``n``. The client only ever sees the snapped cell, the heatmap
+    sums weight × n, and the date filter keeps or drops whole clusters, so the
+    map renders exactly as it would from the individual images.
     """
 
-    query_params = [z, x, y] + where_params + [z, x, y]
+    # Build WHERE conditions for filtering
+    where_conditions = []
+    where_params = []
+
+    if enable_scale_filter:
+        min_scale = get_min_scale_for_zoom(z)
+        if min_scale is not None:
+            where_conditions.append("(scale >= %s OR scale = 0)")
+            where_params.append(min_scale)
+
+    conditions, params = _image_point_conditions(
+        image_id=image_id,
+        collection_id=collection_id,
+        source_id=source_id,
+        subject_id=subject_id,
+        album_id=album_id,
+        georeferenced_by=georeferenced_by,
+        region=region,
+    )
+    where_conditions += conditions
+    where_params += params
+
+    where_conditions.append("ST_Intersects(point_3857, envelope)")
+
+    if not points and z <= settings.MAP_TILE_CLUSTER_MAX_ZOOM:
+        # Half-open tile bounds: a point on an edge shared by two tiles belongs
+        # to exactly one of them, so clusters never need deduplicating.
+        where_conditions.append(
+            "ST_X(point_3857) >= ST_XMin(envelope)"
+            " AND ST_X(point_3857) < ST_XMax(envelope)"
+            " AND ST_Y(point_3857) > ST_YMin(envelope)"
+            " AND ST_Y(point_3857) <= ST_YMax(envelope)"
+        )
+        sql = f"""
+            SELECT ST_AsMVT(clusters.*, 'image_points') AS mvt FROM (
+                SELECT
+                    ST_Point(cell_x, cell_y) AS geom,
+                    fuzzy_start_decdate,
+                    fuzzy_end_decdate,
+                    count(*) AS n
+                FROM (
+                    SELECT
+                        ST_X(geom) AS cell_x,
+                        ST_Y(geom) AS cell_y,
+                        fuzzy_start_decdate,
+                        fuzzy_end_decdate
+                    FROM (
+                        SELECT
+                            ST_AsMVTGeom(point_3857, envelope) AS geom,
+                            fuzzy_start_decdate,
+                            fuzzy_end_decdate
+                        FROM public_georeferences_mvt,
+                            ST_TileEnvelope(%s, %s, %s) AS envelope
+                        WHERE {" AND ".join(where_conditions)}
+                    ) snapped
+                    WHERE geom IS NOT NULL
+                ) cells
+                GROUP BY cell_x, cell_y, fuzzy_start_decdate, fuzzy_end_decdate
+            ) clusters
+        """
+    else:
+        # Low zooms hold the most points per tile, so they get only the
+        # columns the client filters and styles on; popups fetch the rest on
+        # demand.
+        columns = _TILE_BASE_COLUMNS
+        if z >= settings.MAP_TILE_DETAIL_MIN_ZOOM:
+            columns += _TILE_DETAIL_COLUMNS
+        sql = f"""
+            SELECT ST_AsMVT(mvtgeoms.*, 'image_points') AS mvt FROM (
+                SELECT
+                    ST_AsMVTGeom(point_3857, envelope) AS geom,
+                    {", ".join(columns)}
+                FROM public_georeferences_mvt,
+                    ST_TileEnvelope(%s, %s, %s) AS envelope
+                WHERE {" AND ".join(where_conditions)}
+            ) mvtgeoms
+        """
+
+    query_params = [z, x, y] + where_params
 
     with connection.cursor() as cursor:
         cursor.execute(sql, query_params)
@@ -556,6 +670,8 @@ def osm_elements_vector_tiles_endpoint(request, z, x, y):
             INNER JOIN subjects_wikidataitem w ON w.id = s.wikidata_item_id
             INNER JOIN images_subjectmapping sm ON s.id = sm.subject_id
             WHERE ST_Intersects(oe.geometry, ST_Transform(ST_TileEnvelope(%s, %s, %s), 4326))
+                -- Generic subjects ("fire station") match OSM elements anywhere.
+                AND NOT s.generic
             GROUP BY oe.id, s.id, oe.osm_id, oe.osm_type, oe.geometry, s.title, s.slug, w.wikidata_id, oe.geometry_area
             ORDER BY
                 CASE

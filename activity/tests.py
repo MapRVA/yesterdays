@@ -1,4 +1,5 @@
 from datetime import timedelta
+from unittest import mock
 
 from django.contrib.auth.models import User
 from django.core.cache import cache
@@ -32,7 +33,12 @@ from .models import (
     SubjectMappingActivityGroup,
     UserMilestone,
 )
-from .views import get_activity_events
+from .signals import _process_georeference
+from .views import (
+    event_actor,
+    get_activity_events,
+    get_activity_events_from_distinct_actors,
+)
 
 
 TEST_POINT = Point(-77.44, 37.54, srid=4326)
@@ -408,15 +414,176 @@ class ActivityRegionTests(TestCase):
             [other_validation.pk],
         )
 
-    def test_milestones_remain_global_in_a_regional_feed(self):
-        user_milestone = UserMilestone.objects.create(
-            user=self.user, count=5, reached_at=timezone.now()
+    def _group(self, *members):
+        """A georeference group of (image, minutes ago) members."""
+        times = [timezone.now() - timedelta(minutes=ago) for _, ago in members]
+        group = GeoreferenceGroup.objects.create(
+            user=self.user,
+            started_at=min(times),
+            ended_at=max(times),
+            count=len(members),
         )
+        for (image, _), added_at in zip(members, times):
+            GeoreferenceGroupMember.objects.create(
+                group=group,
+                georeference=Georeference.objects.create(
+                    image=image, point=TEST_POINT, georeferenced_by=self.user
+                ),
+                added_at=added_at,
+            )
+        return group
+
+    def test_regional_groups_rank_by_in_region_activity_across_batches(self):
+        # Newest group first, with batches of 1, 2, then 4 groups. The second
+        # batch already holds an in-region group, but the third holds one
+        # whose in-region work is later, so the walk mustn't stop at the
+        # first find.
+        self._group((self.other_image, 1))
+        early = self._group((self.source_region_image, 50), (self.other_image, 5))
+        self._group((self.other_image, 7))
+        late = self._group((self.collection_region_image, 20), (self.other_image, 10))
+        oldest = self._group((self.image_region_image, 90))
+
+        with mock.patch("activity.views.REGIONAL_GROUP_BATCH", 1):
+            self.assertEqual(
+                [
+                    g
+                    for _, g, _ in get_activity_events(
+                        event_types={"group"}, region=self.city, limit=1
+                    )
+                ],
+                [late],
+            )
+            events = get_activity_events(
+                event_types={"group"}, region=self.city, limit=5
+            )
+
+        self.assertEqual([g for _, g, _ in events], [late, early, oldest])
+        self.assertEqual([g.feed_count for _, g, _ in events], [1, 1, 1])
+        self.assertEqual(
+            [[m.image for m in g.feed_members] for _, g, _ in events],
+            [
+                [self.collection_region_image],
+                [self.source_region_image],
+                [self.image_region_image],
+            ],
+        )
+
+    def test_regional_walk_resumes_between_groups_sharing_an_ended_at(self):
+        # One group per batch puts the resume point between two groups that
+        # ended at the same instant; neither may be skipped or repeated.
+        first = self._group((self.source_region_image, 5))
+        second = self._group((self.collection_region_image, 5))
+        GeoreferenceGroup.objects.filter(pk=second.pk).update(ended_at=first.ended_at)
+        GeoreferenceGroupMember.objects.filter(group=second).update(
+            added_at=first.ended_at
+        )
+
+        with mock.patch("activity.views.REGIONAL_GROUP_BATCH", 1):
+            events = get_activity_events(
+                event_types={"group"}, region=self.city, limit=5
+            )
+
+        self.assertCountEqual([g for _, g, _ in events], [first, second])
+
+    def test_backdated_georeference_does_not_rewind_its_group(self):
+        now = timezone.now()
+        for image, timestamp in (
+            (self.source_region_image, now),
+            (self.other_image, now - timedelta(minutes=10)),
+        ):
+            _process_georeference(
+                user=self.user,
+                timestamp=timestamp,
+                georeference=Georeference.objects.create(
+                    image=image, point=TEST_POINT, georeferenced_by=self.user
+                ),
+                aerial_georeference=None,
+            )
+
+        group = GeoreferenceGroup.objects.get(user=self.user)
+        self.assertEqual(group.count, 2)
+        self.assertEqual(group.ended_at, now)
+
+    def test_duplicates_stay_out_of_regional_feeds(self):
+        duplicate = self._make_image(
+            self.city_source_collection,
+            "Duplicate Image",
+        )
+        duplicate.duplicate_of = self.source_region_image
+        duplicate.save(update_fields=["duplicate_of"])
+        comment = Comment.objects.create(
+            image=duplicate, text="On a duplicate", commented_by=self.user
+        )
+        self._group((duplicate, 1))
+
+        self.assertNotIn(comment, self._objects("comment", self.city))
+        self.assertIn(comment, self._objects("comment"))
+        self.assertEqual(self._objects("group", self.city), [])
+
+    def test_feed_images_load_without_the_embedding(self):
+        self._group((self.source_region_image, 1))
+        undisplayed = {"embedding", "search_vector"}
+        for region in (None, self.city):
+            group = self._objects("group", region)[0]
+            comment = self._objects("comment", region)[0]
+            for image in (group.feed_members[0].image, comment.image):
+                self.assertTrue(undisplayed <= image.get_deferred_fields())
+
+    def _georeferenced(self, model, user, image, minutes_ago):
+        """A georeference of ``model`` by ``user``, made ``minutes_ago``."""
+        if model is Georeference:
+            georeference = Georeference.objects.create(
+                image=image, point=TEST_POINT, georeferenced_by=user
+            )
+        else:
+            georeference = AerialGeoreference.objects.create(
+                image=image, polygon=TEST_POLYGON, georeferenced_by=user
+            )
+        # georeferenced_at is auto_now_add, so backdate it after creation.
+        model.objects.filter(pk=georeference.pk).update(
+            georeferenced_at=timezone.now() - timedelta(minutes=minutes_ago)
+        )
+
+    def test_user_milestones_follow_the_regions_the_user_georeferenced(self):
+        reached_at = timezone.now() - timedelta(minutes=5)
+        for model in (Georeference, AerialGeoreference):
+            with self.subTest(model=model.__name__):
+                user = User.objects.create_user(username=f"m-{model.__name__}")
+                self._georeferenced(model, user, self.source_region_image, 10)
+                milestone = UserMilestone.objects.create(
+                    user=user, count=5, reached_at=reached_at
+                )
+
+                self.assertIn(milestone, self._objects("milestone", self.state))
+                self.assertIn(milestone, self._objects("milestone", self.city))
+                self.assertNotIn(milestone, self._objects("milestone", self.other))
+
+    def test_user_milestones_need_in_region_work_by_the_time_reached(self):
+        reached_at = timezone.now() - timedelta(minutes=5)
+        elsewhere = User.objects.create_user(username="elsewhere")
+        self._georeferenced(Georeference, elsewhere, self.other_image, 10)
+        elsewhere_milestone = UserMilestone.objects.create(
+            user=elsewhere, count=5, reached_at=reached_at
+        )
+        latecomer = User.objects.create_user(username="latecomer")
+        self._georeferenced(Georeference, latecomer, self.other_image, 10)
+        self._georeferenced(AerialGeoreference, latecomer, self.source_region_image, 1)
+        latecomer_milestone = UserMilestone.objects.create(
+            user=latecomer, count=5, reached_at=reached_at
+        )
+
+        self.assertEqual(self._objects("milestone", self.state), [])
+        self.assertEqual(
+            set(self._objects("milestone")),
+            {elsewhere_milestone, latecomer_milestone},
+        )
+
+    def test_sitewide_milestones_remain_global_in_a_regional_feed(self):
         sitewide_milestone = SitewideMilestone.objects.create(
             count=100, reached_at=timezone.now()
         )
 
-        self.assertEqual(self._objects("milestone", self.state), [user_milestone])
         self.assertEqual(self._objects("sitewide", self.state), [sitewide_milestone])
 
     def test_home_full_feed_and_ajax_use_the_region_cookie(self):
@@ -473,3 +640,110 @@ class ActivityRegionTests(TestCase):
         self.assertIn(self.source_region_image.pk, returned_image_ids)
         self.assertIn(self.other_image.pk, returned_image_ids)
         self.assertIn(self.regionless_image.pk, returned_image_ids)
+
+
+class DistinctActorEventsTests(TestCase):
+    """The homepage's few activity cards go to different contributors."""
+
+    @classmethod
+    def setUpTestData(cls):
+        cls.busy = User.objects.create_user(username="busy", password="test")
+        cls.second = User.objects.create_user(username="second", password="test")
+        cls.third = User.objects.create_user(username="third", password="test")
+        cls.now = timezone.now()
+
+    def _ago(self, minutes):
+        return self.now - timedelta(minutes=minutes)
+
+    def _milestone(self, user, count, minutes_ago):
+        return UserMilestone.objects.create(
+            user=user, count=count, reached_at=self._ago(minutes_ago)
+        )
+
+    def _group(self, user, minutes_ago):
+        return GeoreferenceGroup.objects.create(
+            user=user,
+            started_at=self._ago(minutes_ago),
+            ended_at=self._ago(minutes_ago),
+            count=1,
+        )
+
+    def _objects(self, limit=3, event_types=None):
+        return [
+            event
+            for _type, event, _timestamp in get_activity_events_from_distinct_actors(
+                limit, event_types=event_types or {"group", "milestone", "sitewide"}
+            )
+        ]
+
+    def test_one_event_per_contributor_newest_first(self):
+        busy_latest = self._milestone(self.busy, 10, 1)
+        for count, minutes in ((25, 2), (50, 3), (100, 4)):
+            self._milestone(self.busy, count, minutes)
+        second = self._milestone(self.second, 10, 5)
+        third = self._group(self.third, 6)
+
+        self.assertEqual(self._objects(), [busy_latest, second, third])
+
+    def test_contributors_beyond_the_first_page_are_found(self):
+        # The first page (limit * 4 events) is all the busy contributor's.
+        busy_latest = self._group(self.busy, 1)
+        for minutes in range(2, 20):
+            self._group(self.busy, minutes)
+        second = self._group(self.second, 30)
+        third = self._group(self.third, 40)
+
+        self.assertEqual(self._objects(), [busy_latest, second, third])
+
+    def test_anonymous_activity_counts_as_one_contributor(self):
+        anonymous = self._group(None, 1)
+        self._group(None, 2)
+        busy = self._group(self.busy, 3)
+        second = self._group(self.second, 4)
+
+        self.assertEqual(self._objects(), [anonymous, busy, second])
+
+    def test_events_without_a_contributor_are_never_deduplicated(self):
+        first = SitewideMilestone.objects.create(count=100, reached_at=self._ago(1))
+        second = SitewideMilestone.objects.create(count=250, reached_at=self._ago(2))
+        busy = self._milestone(self.busy, 10, 3)
+        self._milestone(self.busy, 25, 4)
+
+        self.assertEqual(self._objects(), [first, second, busy])
+
+    def test_repeats_fill_in_when_contributors_run_out(self):
+        latest = self._milestone(self.busy, 10, 1)
+        middle = self._milestone(self.busy, 25, 2)
+        oldest = self._milestone(self.busy, 50, 3)
+        second = self._milestone(self.second, 10, 4)
+        self._milestone(self.busy, 100, 5)
+
+        self.assertEqual(self._objects(limit=4), [latest, middle, oldest, second])
+
+    def test_event_actor(self):
+        sitewide = SitewideMilestone.objects.create(count=100, reached_at=self.now)
+        self.assertEqual(
+            event_actor("milestone", self._milestone(self.busy, 10, 1)),
+            ("user", self.busy.pk),
+        )
+        self.assertEqual(event_actor("group", self._group(None, 1)), "anonymous")
+        self.assertIsNone(event_actor("sitewide", sitewide))
+
+    def test_global_home_spreads_cards_across_contributors(self):
+        self.addCleanup(cache.delete, "site_settings")
+        settings = SiteSettings.load()
+        settings.home_feed_show_georeferences = True
+        settings.home_feed_show_user_milestones = True
+        settings.save()
+        busy_latest = self._milestone(self.busy, 10, 1)
+        self._group(self.busy, 2)
+        self._milestone(self.busy, 25, 3)
+        second = self._group(self.second, 4)
+        third = self._milestone(self.third, 10, 5)
+
+        response = self.client.get(reverse("home"))
+
+        self.assertEqual(
+            [event for _type, event, _ts in response.context["activity_events"]],
+            [busy_latest, second, third],
+        )

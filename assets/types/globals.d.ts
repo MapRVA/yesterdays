@@ -1,5 +1,6 @@
 import type { Map as MapLibreMap } from "maplibre-gl";
 import type {
+  ImageHandlerKey,
   MapLayersData,
   MapLayerType,
 } from "../js/components/layer_control/types";
@@ -36,6 +37,17 @@ declare global {
       ): BootstrapModal;
       getInstance(element: Element): BootstrapModal | null;
     };
+    Collapse: {
+      getOrCreateInstance(
+        element: Element,
+        options?: Record<string, unknown>,
+      ): BootstrapCollapse;
+    };
+  }
+
+  interface BootstrapCollapse {
+    show(): void;
+    hide(): void;
   }
 
   // The single layer previewed on the map layer detail page, serialized by
@@ -45,6 +57,9 @@ declare global {
     type: MapLayerType;
     url: string;
     attribution: string;
+    // The layer's extent as [west, south, east, north]; null for Global
+    // layers, which have none.
+    bounds?: MapBounds | null;
   }
 
   // Initial state for the staff map layer edit page, serialized by
@@ -54,25 +69,36 @@ declare global {
     name: string;
     type: MapLayerType;
     url: string;
+    imageHandler: ImageHandlerKey | "";
+    dateFiltered: boolean;
     attribution: string;
     collection: string;
   }
 
   interface Window {
     // Django-provided configuration, set by inline scripts in templates/base.html
-    DEFAULT_MAP_CENTER?: [number, number];
-    DEFAULT_MAP_ZOOM?: number;
+    // The selected navbar region's map view; null with no region selected.
+    // REGION_MAP_ZOOM is how close to show a region that has no bounds.
     REGION_MAP_CENTER?: [number, number] | null;
     REGION_MAP_BOUNDS?: MapBounds | null;
+    REGION_MAP_ZOOM?: number | null;
 
-    // Geocoder configuration: the search bounding box is
-    // [west, south, east, north]; ADMIN_EMAIL is sent to Nominatim as a
-    // contact address and is null when unset.
-    DEFAULT_SEARCH_BBOX?: [number, number, number, number];
-    SEARCH_BBOX?: MapBounds;
+    // Geocoder configuration: the selected region's search bounding box,
+    // [west, south, east, north], or null to search the whole world;
+    // ADMIN_EMAIL is sent to Nominatim as a contact address and is null
+    // when unset.
+    SEARCH_BBOX?: MapBounds | null;
     ADMIN_EMAIL?: string | null;
 
     MAP_LAYERS_DATA?: MapLayersData;
+    // Earliest year on the map's date-range slider (settings.TIME_SLIDER_MIN_YEAR)
+    TIME_SLIDER_MIN_YEAR?: number | null;
+    // Starting year of a date-filtered base layer such as OpenHistoricalMap
+    // (settings.MAP_DATE_DEFAULT_YEAR)
+    MAP_DATE_DEFAULT_YEAR?: number | null;
+    // Highest zoom of clustered image-point tiles
+    // (settings.MAP_TILE_CLUSTER_MAX_ZOOM; negative = no clustering)
+    MAP_TILE_CLUSTER_MAX_ZOOM?: number | null;
     MAP_LAYER?: PreviewMapLayer;
     layerEditConfig?: LayerEditConfig;
 
@@ -97,12 +123,15 @@ declare global {
     bootstrap: BootstrapNamespace;
 
     // Toast-style alert helper, defined in js/components/notifications.js and
-    // loaded sitewide by assets/index.js
+    // loaded sitewide by assets/index.js. The message is rendered as plain text.
     showAlert: (
       type: "success" | "danger" | "warning" | "info" | "primary" | "secondary",
       message: string,
       duration?: number,
     ) => void;
+
+    // CSRF token for POSTs from page scripts, defined in assets/index.js
+    getCsrfToken: () => string;
 
     // PMTiles protocol registration, shared with still-JS page bundles
     pmtilesProtocolSetup: boolean;

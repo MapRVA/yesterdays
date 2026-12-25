@@ -10,15 +10,18 @@
 
     {% block opengraph %}{% endblock %}
     <script>
-        // Global map configuration
-        window.DEFAULT_MAP_CENTER = {{ default_map_center }};
-        window.DEFAULT_MAP_ZOOM = {{ default_map_zoom }};
-        window.DEFAULT_SEARCH_BBOX = {{ default_search_bbox }};
+        // Global map configuration: the selected navbar region's view, or the
+        // image's region when georeferencing. With no region these are null,
+        // and maps fit the whole world while the geocoder searches it.
         window.REGION_MAP_CENTER = {% if region_map_center %}{{ region_map_center }}{% else %}null{% endif %};
         window.REGION_MAP_BOUNDS = {% if region_map_bounds %}{{ region_map_bounds }}{% else %}null{% endif %};
-        window.SEARCH_BBOX = {% if region_search_bbox %}{{ region_search_bbox }}{% else %}{{ default_search_bbox }}{% endif %};
+        window.REGION_MAP_ZOOM = {% if region_map_zoom %}{{ region_map_zoom }}{% else %}null{% endif %};
+        window.SEARCH_BBOX = {% if region_search_bbox %}{{ region_search_bbox }}{% else %}null{% endif %};
         window.ADMIN_EMAIL = {% if admin_email %}"{{ admin_email }}"{% else %}null{% endif %};
         window.MAP_LAYERS_DATA = {{ map_layers_json|safe }};
+        window.TIME_SLIDER_MIN_YEAR = {% if time_slider_min_year %}{{ time_slider_min_year }}{% else %}null{% endif %};
+        window.MAP_DATE_DEFAULT_YEAR = {% if map_date_default_year %}{{ map_date_default_year }}{% else %}null{% endif %};
+        window.MAP_TILE_CLUSTER_MAX_ZOOM = {% if map_tile_cluster_max_zoom is not None %}{{ map_tile_cluster_max_zoom }}{% else %}null{% endif %};
     </script>
 
     <!-- Global bundle (Alpine.js + site-wide scripts) - loads first to set up window.Alpine -->
@@ -66,7 +69,7 @@
                             <li><a class="dropdown-item" href="{% url 'subjects:browse_subjects' %}">Subjects</a></li>
                             <li><a class="dropdown-item" href="{% url 'images:browse_aerials' %}">From Above</a></li>
                             <li><a class="dropdown-item" href="{% url 'images:favorites' %}">Favorites</a></li>
-                            <li><a class="dropdown-item" href="{% url 'maps:browse_maps' %}">Map Layers</a></li>
+                            <li><a class="dropdown-item" href="{% url 'maps:browse_maps' %}">Layer Index</a></li>
                             {% if DIRECTORIES_ENABLED %}<li><a class="dropdown-item" href="{% url 'directories:directory_list' %}">Directories</a></li>{% endif %}
                             <li><a class="dropdown-item" href="{% url 'activity:feed' %}">Activity</a></li>
                             <li><a class="dropdown-item" href="{% url 'stats' %}">Stats</a></li>
@@ -94,6 +97,7 @@
                                 {% endif %}
                             </a></li>
                             <li><a class="dropdown-item" href="{% url 'images:duplicate_image_pairs' %}">Possible Duplicates</a></li>
+                            <li><a class="dropdown-item" href="{% url 'images:precollection_list' %}">Precollection Review</a></li>
                             <li><a class="dropdown-item" href="{% url 'admin:index' %}">Admin Panel</a></li>
                         </ul>
                     </li>
@@ -181,6 +185,7 @@
         <div class="container">
             <div class="row">
                 <div class="col-md-6">
+                    {% block footer_start %}{% endblock %}
                 </div>
                 <div class="col-md-6 text-md-end">
                     <p class="mb-0">

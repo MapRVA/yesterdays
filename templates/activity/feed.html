@@ -1,7 +1,7 @@
 {% extends 'base.html' %}
 {% load django_vite %}
 
-{% block title %}{% if current_region %}Activity in {{ current_region.long_name }} - Yesterdays{% else %}Activity Feed - Yesterdays{% endif %}{% endblock %}
+{% block title %}{% if current_region %}Activity in {{ current_region.long_name }} – Yesterdays{% else %}Activity Feed – Yesterdays{% endif %}{% endblock %}
 
 {% block extra_js %}
 {% vite_asset 'assets/js/pages/activity_feed.ts' %}

@@ -20,6 +20,7 @@
 // Import autocomplete for subject search in modals
 import autoComplete from "@tarekraafat/autocomplete.js";
 import "../../styles/components/autocomplete.css";
+import { escapeHtml, highlight } from "./multi_select_autocomplete";
 
 // Import filter cards component (auto-initializes and exposes global functions)
 import "./filter_cards.js";
@@ -30,6 +31,23 @@ import "./notifications.js";
 // Import album dropdown component - it auto-initializes on DOMContentLoaded
 // with hardcoded API URLs, so no configuration needed
 import "./album_dropdown.js";
+
+function emptyRegionChange() {
+  return {
+    preview: null, // bulk/region/preview/ response
+    previewError: null,
+    mode: "set", // "set" | "clear"
+    query: "",
+    suggestions: [],
+    searched: false,
+    target: null, // chosen autocomplete suggestion
+    saving: false,
+  };
+}
+
+function pluralize(count, noun) {
+  return `${count} ${noun}${count === 1 ? "" : "s"}`;
+}
 
 /**
  * Alpine.js component for image grid state management
@@ -47,6 +65,10 @@ export function imageGrid() {
     selectedAlbum: null,
     albumMode: "existing",
     pendingBulkAction: null,
+
+    // Change-region modal state (staff). Replaced wholesale on each open.
+    regionChange: emptyRegionChange(),
+    _regionSearchController: null,
 
     /**
      * Initialize the component
@@ -76,6 +98,10 @@ export function imageGrid() {
 
       this.$el.addEventListener("bulk-mark-will-not-georef", () => {
         this.bulkMarkWillNotGeoref();
+      });
+
+      this.$el.addEventListener("show-change-region-modal", () => {
+        this.showChangeRegionModal();
       });
     },
 
@@ -227,33 +253,25 @@ export function imageGrid() {
             element: (item, data) => {
               item.style =
                 "display: flex; justify-content: space-between; align-items: center;";
-              let description = data.value.description
-                ? data.value.description.substring(0, 40) + "..."
+              // Titles and descriptions come from Wikidata, which anyone can
+              // edit: escape everything (data.match is escaped by highlight()).
+              const description = data.value.description
+                ? escapeHtml(data.value.description.substring(0, 40)) + "..."
                 : "";
               item.innerHTML = `
                 <span style="text-overflow: ellipsis; white-space: nowrap; overflow: hidden;">
                     ${data.match} <small class="text-muted ms-2">${description}</small>
                 </span>
                 <span class="text-muted" style="display: flex; align-items: center; font-size: 13px; font-weight: 100; text-transform: uppercase;">
-                    ${data.value.wikidata_id || ""}
+                    ${escapeHtml(data.value.wikidata_id || "")}
                 </span>`;
             },
           },
           threshold: 2,
           // The server does the (fuzzy) filtering and ranking; never drop
           // or reorder results client-side. <mark> literal substring hits;
-          // typo-only hits render as plain text.
-          searchEngine: (query, record) => {
-            const idx = record.toLowerCase().indexOf(query.toLowerCase());
-            if (idx === -1) return record;
-            return (
-              record.slice(0, idx) +
-              "<mark>" +
-              record.slice(idx, idx + query.length) +
-              "</mark>" +
-              record.slice(idx + query.length)
-            );
-          },
+          // typo-only hits render as plain (escaped) text.
+          searchEngine: highlight,
           events: {
             input: {
               selection: (event) => {
@@ -1005,6 +1023,223 @@ export function imageGrid() {
       card
         .querySelector(".card-footer a.btn-success")
         ?.setAttribute("href", `/polygonal-georeference/${id}/`);
+    },
+
+    // ==================== Change Region (staff) ====================
+    //
+    // Plain methods rather than getters throughout: the page components
+    // (searchGrid, similarImagesGrid) spread this object, which evaluates
+    // getters once instead of copying them.
+
+    /**
+     * Open the change-region modal, fetching a summary of the regions the
+     * selection is currently in alongside the default (popular) suggestions.
+     */
+    showChangeRegionModal() {
+      if (this.selectedIds.size === 0) return;
+      const modalEl = document.getElementById("bulkChangeRegionModal");
+      if (!modalEl) return;
+
+      this.regionChange = emptyRegionChange();
+      bootstrap.Modal.getOrCreateInstance(modalEl).show();
+      this.loadRegionPreview();
+      this.searchRegions();
+    },
+
+    async loadRegionPreview() {
+      try {
+        const response = await fetch("/api/v1/bulk/region/preview/", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRFToken": this.getCsrfToken(),
+          },
+          body: JSON.stringify({ image_ids: this.getSelectedIds() }),
+        });
+        const result = await response.json();
+        if (response.ok && result.success) {
+          this.regionChange.preview = result;
+        } else {
+          this.regionChange.previewError =
+            result.error || "Couldn't load the selected images' regions.";
+        }
+      } catch (error) {
+        console.error("Error loading region preview:", error);
+        this.regionChange.previewError =
+          "Couldn't load the selected images' regions.";
+      }
+    },
+
+    /**
+     * Fetch region suggestions for the modal's search field. An empty query
+     * returns the popular regions, as in the navbar selector.
+     */
+    async searchRegions() {
+      this._regionSearchController?.abort();
+      const controller = new AbortController();
+      this._regionSearchController = controller;
+
+      const url = new URL("/regions/api/autocomplete/", window.location.origin);
+      const query = this.regionChange.query.trim();
+      if (query) url.searchParams.set("q", query);
+
+      try {
+        const response = await fetch(url, { signal: controller.signal });
+        if (!response.ok) return;
+        this.regionChange.suggestions = await response.json();
+        this.regionChange.searched = true;
+      } catch (error) {
+        if (error.name !== "AbortError") {
+          console.error("Region autocomplete error:", error);
+        }
+      }
+    },
+
+    chooseRegion(region) {
+      this.regionChange.target = region;
+    },
+
+    isChosenRegion(region) {
+      return this.regionChange.target?.wikidata_id === region.wikidata_id;
+    },
+
+    /** Selected images whose region is set on the image itself. */
+    regionImageLevelCount() {
+      const preview = this.regionChange.preview;
+      if (!preview) return 0;
+      return preview.image_level.reduce((sum, group) => sum + group.count, 0);
+    },
+
+    /** Selected images with the chosen region already set on the image. */
+    regionAlreadySetCount() {
+      const { preview, target } = this.regionChange;
+      if (!preview || !target) return 0;
+      const group = preview.image_level.find(
+        (g) => g.region.wikidata_id === target.wikidata_id,
+      );
+      return group ? group.count : 0;
+    },
+
+    /** Selected images that inherit the chosen region today. */
+    regionInheritingTargetCount() {
+      const { preview, target } = this.regionChange;
+      if (!preview || !target) return 0;
+      const group = preview.inherited.find(
+        (g) => g.region?.wikidata_id === target.wikidata_id,
+      );
+      return group ? group.count : 0;
+    },
+
+    /** How many images the pending change would actually write. */
+    regionChangeCount() {
+      const { preview, mode, target } = this.regionChange;
+      if (!preview) return 0;
+      if (mode === "clear") return this.regionImageLevelCount();
+      if (!target) return 0;
+      return preview.total - this.regionAlreadySetCount();
+    },
+
+    /** Warning about image-level regions the change would overwrite. */
+    regionOverwriteWarning() {
+      const { mode, target } = this.regionChange;
+      // Clearing only ever touches image-level regions; the button says how
+      // many, and the summary above lists which.
+      if (mode === "clear" || !target) return "";
+      const n = this.regionImageLevelCount() - this.regionAlreadySetCount();
+      return n
+        ? `${pluralize(n, "image")} already ${n === 1 ? "has" : "have"} a different region set on the image itself, which will be replaced.`
+        : "";
+    },
+
+    /** Notes on images the change leaves alone or pins. */
+    regionChangeNotes() {
+      const { mode, target } = this.regionChange;
+      const notes = [];
+      if (mode === "clear") {
+        if (this.regionChange.preview && !this.regionImageLevelCount()) {
+          notes.push(
+            "None of the selected images has a region set on the image itself, so there is nothing to clear.",
+          );
+        }
+        return notes;
+      }
+      if (!target) return notes;
+      const alreadySet = this.regionAlreadySetCount();
+      if (alreadySet) {
+        notes.push(
+          `${pluralize(alreadySet, "image")} already ${alreadySet === 1 ? "has" : "have"} ${target.long_name} set and will be left unchanged.`,
+        );
+      }
+      const inheriting = this.regionInheritingTargetCount();
+      if (inheriting) {
+        notes.push(
+          `${pluralize(inheriting, "image")} already ${inheriting === 1 ? "inherits" : "inherit"} ${target.long_name} from ${inheriting === 1 ? "its" : "their"} collection or source. ${inheriting === 1 ? "It" : "They"} will now have it set on the image itself, so a later change to the collection's region won't move ${inheriting === 1 ? "it" : "them"}.`,
+        );
+      }
+      return notes;
+    },
+
+    canConfirmRegionChange() {
+      const { preview, mode, target, saving } = this.regionChange;
+      if (!preview || saving) return false;
+      if (mode === "set" && !target) return false;
+      return this.regionChangeCount() > 0;
+    },
+
+    regionConfirmLabel() {
+      const { mode, target } = this.regionChange;
+      const n = this.regionChangeCount();
+      if (mode === "clear") return `Clear Region on ${pluralize(n, "Image")}`;
+      if (!target) return "Choose a Region";
+      return `Move ${pluralize(n, "Image")} to ${target.long_name}`;
+    },
+
+    async executeRegionChange() {
+      if (!this.canConfirmRegionChange()) return;
+      const { mode, target } = this.regionChange;
+      this.regionChange.saving = true;
+
+      try {
+        const response = await fetch("/api/v1/bulk/region/", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-CSRFToken": this.getCsrfToken(),
+          },
+          body: JSON.stringify({
+            image_ids: this.getSelectedIds(),
+            region: mode === "clear" ? null : target.wikidata_id,
+          }),
+        });
+        const result = await response.json();
+
+        if (response.ok && result.success) {
+          bootstrap.Modal.getInstance(
+            document.getElementById("bulkChangeRegionModal"),
+          )?.hide();
+          const count = pluralize(result.updated_count, "image");
+          this.showAlert(
+            "success",
+            result.region
+              ? `Moved ${count} to ${result.region.long_name}.`
+              : `Cleared the image-level region on ${count}.`,
+          );
+          this.toggleSelectionMode();
+        } else {
+          this.showAlert(
+            "danger",
+            result.error || "Failed to change the region. Please try again.",
+          );
+        }
+      } catch (error) {
+        console.error("Error changing region:", error);
+        this.showAlert(
+          "danger",
+          "An error occurred while changing the region.",
+        );
+      } finally {
+        this.regionChange.saving = false;
+      }
     },
 
     // ==================== Utility Methods ====================
